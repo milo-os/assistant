@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -580,5 +582,362 @@ func TestInputPlusOutputTooLong(t *testing.T) {
 	var me *agentcore.ModelError
 	if !errors.As(err, &me) || me.Class != agentcore.ErrClassContextLength {
 		t.Fatalf("not classified as context-length: %v", err)
+	}
+}
+
+// The gateway token is a projected ServiceAccount token the kubelet rewrites in
+// place, so the second request must carry a token written after construction.
+func TestStreamGatewayModeTokenFileRereadPerRequest(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("first-token\n"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+
+	var cap capturedRequest
+	srv := fakeServer(t, textStreamSSE(), &cap)
+	defer srv.Close()
+
+	m := New(Options{ModelID: "claude-test", BaseURL: srv.URL, TokenFile: tokenPath, AllowInsecureCredentialForwarding: true})
+
+	drain(t, mustStream(t, m, agentcore.Request{Messages: []agentcore.Message{agentcore.UserMessage("hello")}}))
+	if got := cap.headers.Get("Authorization"); got != "Bearer first-token" {
+		t.Fatalf("first request Authorization=%q, want %q", got, "Bearer first-token")
+	}
+	if got := cap.headers.Get("x-api-key"); got != "" {
+		t.Fatalf("a gateway token is not a model credential, got x-api-key=%q", got)
+	}
+
+	if err := os.WriteFile(tokenPath, []byte("second-token\n"), 0o600); err != nil {
+		t.Fatalf("rotate token: %v", err)
+	}
+
+	drain(t, mustStream(t, m, agentcore.Request{Messages: []agentcore.Message{agentcore.UserMessage("again")}}))
+	if got := cap.headers.Get("Authorization"); got != "Bearer second-token" {
+		t.Fatalf("after rotation Authorization=%q, want %q", got, "Bearer second-token")
+	}
+}
+
+func TestStreamGatewayModeTokenFileUnreadable(t *testing.T) {
+	var cap capturedRequest
+	srv := fakeServer(t, textStreamSSE(), &cap)
+	defer srv.Close()
+
+	m := New(Options{ModelID: "claude-test", BaseURL: srv.URL, TokenFile: filepath.Join(t.TempDir(), "absent")})
+
+	parts := drain(t, mustStream(t, m, agentcore.Request{Messages: []agentcore.Message{agentcore.UserMessage("hello")}}))
+	if len(parts) == 0 {
+		t.Fatal("want a terminal error part, got no parts")
+	}
+	last := parts[len(parts)-1]
+	if last.Kind != agentcore.StreamPartError || last.Err == nil {
+		t.Fatalf("last part = %+v, want a StreamPartError carrying an error", last)
+	}
+	if !strings.Contains(last.Err.Error(), "reading gateway token") {
+		t.Fatalf("err = %v, want it to name the unreadable token file", last.Err)
+	}
+	if cap.headers != nil {
+		t.Error("no request should have been sent without a token")
+	}
+}
+
+func cacheMarked(v any) bool {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	cc, ok := m["cache_control"].(map[string]any)
+	return ok && cc["type"] == "ephemeral"
+}
+
+func lastBlock(t *testing.T, list any) any {
+	t.Helper()
+	items, ok := list.([]any)
+	if !ok || len(items) == 0 {
+		t.Fatalf("want a non-empty list, got %#v", list)
+	}
+	return items[len(items)-1]
+}
+
+func countMarked(list any) int {
+	items, _ := list.([]any)
+	n := 0
+	for _, item := range items {
+		if cacheMarked(item) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestStreamMarksCacheBreakpoints(t *testing.T) {
+	var cap capturedRequest
+	srv := fakeServer(t, textStreamSSE(), &cap)
+	defer srv.Close()
+
+	schema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`)
+	m := New(Options{ModelID: "claude-test", BaseURL: srv.URL, CachePrompts: true})
+	drain(t, mustStream(t, m, agentcore.Request{
+		System: "sys",
+		Tools: []agentcore.ToolDefinition{
+			{Name: "first", InputSchema: schema},
+			{Name: "second", InputSchema: schema},
+		},
+		Messages: []agentcore.Message{
+			agentcore.UserMessage("diagnose p-1"),
+			{Role: agentcore.RoleAssistant, Content: []agentcore.ContentPart{
+				agentcore.TextPart("checking"),
+				{Kind: agentcore.ContentToolCall, ToolCall: &agentcore.ToolCall{ID: "tc-1", Name: "first", Input: json.RawMessage(`{"id":"p-1"}`)}},
+			}},
+			{Role: agentcore.RoleTool, Content: []agentcore.ContentPart{
+				{Kind: agentcore.ContentToolResult, ToolResult: &agentcore.ToolResult{ToolCallID: "tc-1", Name: "first", Content: "lagging"}},
+			}},
+		},
+	}))
+
+	tools := cap.body["tools"]
+	if !cacheMarked(lastBlock(t, tools)) || countMarked(tools) != 1 {
+		t.Errorf("want only the last tool marked, got %v", tools)
+	}
+	if !cacheMarked(lastBlock(t, cap.body["system"])) {
+		t.Errorf("want the system prompt marked, got %v", cap.body["system"])
+	}
+
+	messages, _ := cap.body["messages"].([]any)
+	for i, msg := range messages {
+		content := msg.(map[string]any)["content"]
+		want := 0
+		if i == len(messages)-1 {
+			want = 1
+			if !cacheMarked(lastBlock(t, content)) {
+				t.Errorf("want the final block of the last message marked, got %v", content)
+			}
+		}
+		if got := countMarked(content); got != want {
+			t.Errorf("message %d: %d marked blocks, want %d", i, got, want)
+		}
+	}
+}
+
+func TestStreamCachesWithoutToolsOrSystem(t *testing.T) {
+	var cap capturedRequest
+	srv := fakeServer(t, textStreamSSE(), &cap)
+	defer srv.Close()
+
+	m := New(Options{ModelID: "claude-test", BaseURL: srv.URL, CachePrompts: true})
+	drain(t, mustStream(t, m, agentcore.Request{Messages: []agentcore.Message{agentcore.UserMessage("hi")}}))
+
+	if _, ok := cap.body["tools"]; ok {
+		t.Errorf("no tools were given, got %v", cap.body["tools"])
+	}
+	if _, ok := cap.body["system"]; ok {
+		t.Errorf("no system prompt was given, got %v", cap.body["system"])
+	}
+	messages, _ := cap.body["messages"].([]any)
+	if !cacheMarked(lastBlock(t, lastBlock(t, messages).(map[string]any)["content"])) {
+		t.Errorf("want the only message marked, got %v", messages)
+	}
+}
+
+// The API refuses cache_control on an empty text block, so a marker there would
+// turn a request about empty input into a confusing cache error.
+func TestStreamSkipsCacheMarkOnEmptyText(t *testing.T) {
+	var cap capturedRequest
+	srv := fakeServer(t, textStreamSSE(), &cap)
+	defer srv.Close()
+
+	m := New(Options{ModelID: "claude-test", BaseURL: srv.URL, CachePrompts: true})
+	drain(t, mustStream(t, m, agentcore.Request{Messages: []agentcore.Message{agentcore.UserMessage("")}}))
+
+	messages, _ := cap.body["messages"].([]any)
+	if countMarked(lastBlock(t, messages).(map[string]any)["content"]) != 0 {
+		t.Errorf("an empty text block must not be marked, got %v", messages)
+	}
+}
+
+// A plaintext gateway is refused before the Authorization header is set. The
+// adapter reports it as a terminal error part, and no request reaches the
+// server.
+func TestStreamGatewayModeTokenFileRefusesPlaintext(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("secret-token\n"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+
+	var cap capturedRequest
+	srv := fakeServer(t, textStreamSSE(), &cap)
+	defer srv.Close()
+
+	m := New(Options{ModelID: "claude-test", BaseURL: srv.URL, TokenFile: tokenPath})
+	parts := drain(t, mustStream(t, m, agentcore.Request{Messages: []agentcore.Message{agentcore.UserMessage("hello")}}))
+	if len(parts) == 0 {
+		t.Fatal("want a terminal error part, got no parts")
+	}
+	last := parts[len(parts)-1]
+	if last.Kind != agentcore.StreamPartError || last.Err == nil {
+		t.Fatalf("last part = %+v, want a StreamPartError carrying an error", last)
+	}
+	// The adapter keeps transport errors' text, so the refusal reaches the log.
+	if !strings.Contains(last.Err.Error(), "https") {
+		t.Fatalf("err = %v, want an https refusal", last.Err)
+	}
+	if strings.Contains(last.Err.Error(), "secret-token") {
+		t.Fatalf("refusal leaked the token: %v", last.Err)
+	}
+	if cap.headers != nil {
+		t.Fatal("a refused request still reached the gateway")
+	}
+}
+
+// An https gateway that redirects to plaintext must not be followed: the client
+// would carry the token with it.
+func TestStreamGatewayModeTokenFileRefusesDowngradeRedirect(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("secret-token\n"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+
+	var cap capturedRequest
+	plain := fakeServer(t, textStreamSSE(), &cap)
+	defer plain.Close()
+	var gotAuth string
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		http.Redirect(w, r, plain.URL+"/v1/messages", http.StatusTemporaryRedirect)
+	}))
+	defer secure.Close()
+
+	// The adapter clones the default transport at construction, so this is how
+	// it comes to trust the test server without an HTTPClient override, which
+	// would replace the redirect policy under test.
+	original := http.DefaultTransport
+	http.DefaultTransport = secure.Client().Transport
+	defer func() { http.DefaultTransport = original }()
+
+	m := New(Options{ModelID: "claude-test", BaseURL: secure.URL, TokenFile: tokenPath})
+	// The adapter fixes the text of a failure that has a response, so the
+	// refusal is told apart by what each server saw.
+	if err := streamErr(t, m); err == nil {
+		t.Fatal("want an error from the refused redirect")
+	}
+	if gotAuth != "Bearer secret-token" {
+		t.Fatalf("https Authorization = %q, want the token", gotAuth)
+	}
+	if cap.headers != nil {
+		t.Fatal("the redirect to plaintext was followed")
+	}
+}
+
+func TestStreamSendsNoCacheMarksByDefault(t *testing.T) {
+	var cap capturedRequest
+	srv := fakeServer(t, textStreamSSE(), &cap)
+	defer srv.Close()
+
+	m := New(Options{ModelID: "claude-test", BaseURL: srv.URL})
+	drain(t, mustStream(t, m, agentcore.Request{
+		System:   "sys",
+		Tools:    []agentcore.ToolDefinition{{Name: "first", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+		Messages: []agentcore.Message{agentcore.UserMessage("hi")},
+	}))
+
+	body, err := json.Marshal(cap.body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "cache_control") {
+		t.Errorf("caching is opt-in, got %s", body)
+	}
+}
+
+type namedTool string
+
+func (n namedTool) Definition() agentcore.ToolDefinition {
+	return agentcore.ToolDefinition{Name: string(n), InputSchema: json.RawMessage(`{"type":"object"}`)}
+}
+
+func (namedTool) Execute(context.Context, json.RawMessage) (string, error) { return "", nil }
+
+// A cache read needs the later request to repeat the earlier one exactly up to
+// a marked block, so everything the first turn marked must come back unchanged.
+func TestStreamLaterTurnRepeatsTheCachedPrefix(t *testing.T) {
+	var cap capturedRequest
+	srv := fakeServer(t, textStreamSSE(), &cap)
+	defer srv.Close()
+
+	tools := agentcore.ToolSet{}
+	for _, name := range []string{"c", "a", "e", "b", "d", "f", "g", "h"} {
+		tools[name] = namedTool(name)
+	}
+	m := New(Options{ModelID: "claude-test", BaseURL: srv.URL, CachePrompts: true})
+	send := func(messages ...agentcore.Message) map[string]any {
+		drain(t, mustStream(t, m, agentcore.Request{System: "sys", Tools: tools.Definitions(), Messages: messages}))
+		return cap.body
+	}
+	asJSON := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.ReplaceAll(string(b), `"cache_control":{"type":"ephemeral"},`, "")
+	}
+
+	question := agentcore.UserMessage("first question")
+	answer := agentcore.Message{Role: agentcore.RoleAssistant, Content: []agentcore.ContentPart{agentcore.TextPart("answer")}}
+	first := send(question)
+	second := send(question, answer, agentcore.UserMessage("second question"))
+
+	for _, field := range []string{"tools", "system"} {
+		if got, want := asJSON(second[field]), asJSON(first[field]); got != want {
+			t.Errorf("%s changed between turns:\n got %s\nwant %s", field, got, want)
+		}
+	}
+	got, want := second["messages"].([]any)[0], first["messages"].([]any)[0]
+	if asJSON(got) != asJSON(want) {
+		t.Errorf("the earlier turn changed:\n got %s\nwant %s", asJSON(got), asJSON(want))
+	}
+}
+
+// The gateway holds the model credential, so nothing the SDK finds in the
+// environment may reach it.
+func TestStreamGatewayModeIgnoresEnvironmentCredentials(t *testing.T) {
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "from-the-environment")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	var cap capturedRequest
+	srv := fakeServer(t, textStreamSSE(), &cap)
+	defer srv.Close()
+
+	m := New(Options{ModelID: "claude-test", BaseURL: srv.URL})
+	drain(t, mustStream(t, m, agentcore.Request{Messages: []agentcore.Message{agentcore.UserMessage("hi")}}))
+
+	if got := cap.headers.Get("Authorization"); got != "" {
+		t.Errorf("Authorization = %q, want none", got)
+	}
+	if got := cap.headers.Get("x-api-key"); got != "" {
+		t.Errorf("x-api-key = %q, want none", got)
+	}
+}
+
+func TestStreamFullToolSchemas(t *testing.T) {
+	var cap capturedRequest
+	srv := fakeServer(t, textStreamSSE(), &cap)
+	defer srv.Close()
+
+	schema := `{"$defs":{"ref":{"type":"string"}},"additionalProperties":false,"properties":{"id":{"$ref":"#/$defs/ref"}},"required":["id"],"type":"object"}`
+	for full, want := range map[bool]string{
+		true:  schema,
+		false: `{"properties":{"id":{"$ref":"#/$defs/ref"}},"required":["id"],"type":"object"}`,
+	} {
+		m := New(Options{ModelID: "claude-test", BaseURL: srv.URL, FullToolSchemas: full})
+		drain(t, mustStream(t, m, agentcore.Request{
+			Tools:    []agentcore.ToolDefinition{{Name: "lookup", InputSchema: json.RawMessage(schema)}},
+			Messages: []agentcore.Message{agentcore.UserMessage("hi")},
+		}))
+		got, err := json.Marshal(lastBlock(t, cap.body["tools"]).(map[string]any)["input_schema"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("FullToolSchemas=%v: schema = %s, want %s", full, got, want)
+		}
 	}
 }

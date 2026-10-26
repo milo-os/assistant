@@ -16,7 +16,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
@@ -31,12 +33,16 @@ const (
 	providerName    = "anthropic"
 	requestIDHeader = "Request-Id"
 	streamSummary   = "Anthropic API error while streaming"
+
+	// responseHeaderTimeout matches the SDK's default client.
+	responseHeaderTimeout = 10 * time.Minute
 )
 
 // Options configures a [Model]. ModelID is required. APIKey enables the
 // standard Anthropic endpoint; leave it empty (and set BaseURL) to route
 // through a gateway that injects the upstream credential itself, in which
-// case no Authorization header is sent.
+// case no model credential is sent. TokenFile then optionally proves which
+// workload is calling that gateway.
 type Options struct {
 	// ModelID is the Anthropic model id (e.g. "claude-sonnet-4-6").
 	ModelID string
@@ -44,6 +50,22 @@ type Options struct {
 	APIKey string
 	// BaseURL overrides the API base URL. Empty uses the SDK default.
 	BaseURL string
+	// TokenFile names a file holding a bearer token to present to the
+	// gateway, re-read on every request so a rotated projected
+	// ServiceAccount token keeps working. Ignored when APIKey is set.
+	TokenFile string
+	// AllowInsecureCredentialForwarding is the dev-only escape hatch: it allows
+	// TokenFile's credential to be sent to a plaintext http BaseURL. False (the
+	// default) refuses the request before the Authorization header is set.
+	AllowInsecureCredentialForwarding bool
+	// CachePrompts marks the tools, the system prompt and the conversation so
+	// far as cacheable. Cache writes cost more than plain input, so it is off
+	// by default.
+	CachePrompts bool
+	// FullToolSchemas sends each tool's input schema whole. Off, only its
+	// properties and required keys are sent, so a schema that uses $defs
+	// arrives with references that point nowhere.
+	FullToolSchemas bool
 	// HTTPClient overrides the HTTP client (custom CA, TLS settings). Nil
 	// uses the SDK default.
 	HTTPClient *http.Client
@@ -51,8 +73,10 @@ type Options struct {
 
 // Model is an [agentcore.Model] backed by the Anthropic Messages API.
 type Model struct {
-	client  anthropic.Client
-	modelID string
+	client          anthropic.Client
+	modelID         string
+	cachePrompts    bool
+	fullToolSchemas bool
 }
 
 // New constructs a [Model] from opts.
@@ -62,29 +86,92 @@ func New(opts Options) *Model {
 	// and is bounded by the per-turn deadline. Leaving the SDK's default (2)
 	// enabled would compound with ours and multiply the attempt count.
 	reqOpts := []option.RequestOption{option.WithMaxRetries(0)}
-	if opts.APIKey != "" {
+	switch {
+	case opts.APIKey != "":
 		reqOpts = append(reqOpts, option.WithAPIKey(opts.APIKey))
-	} else {
-		// Keyless (gateway) posture: explicitly clear any environment-derived
-		// key and install a passthrough middleware. The SDK otherwise refuses
-		// to send a credential-less request; with the key cleared and an extra
-		// middleware present it sends no Authorization/X-Api-Key header, which
-		// is exactly what a gateway that injects the upstream credential wants.
-		reqOpts = append(reqOpts, option.WithAPIKey(""), option.WithMiddleware(passthroughMiddleware))
+	case opts.TokenFile != "":
+		reqOpts = append(reqOpts, option.WithMiddleware(bearerFromFile(opts.TokenFile, opts.AllowInsecureCredentialForwarding)))
+	}
+	if opts.APIKey == "" {
+		// Gateway posture: the gateway injects the model credential, so none may
+		// come from here. The SDK would otherwise pick one up from
+		// ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, a profile or federation.
+		reqOpts = append(reqOpts, option.WithoutEnvironmentDefaults())
 	}
 	if opts.BaseURL != "" {
 		reqOpts = append(reqOpts, option.WithBaseURL(opts.BaseURL))
 	}
 	if opts.HTTPClient != nil {
 		reqOpts = append(reqOpts, option.WithHTTPClient(opts.HTTPClient))
+	} else if opts.APIKey == "" {
+		// WithoutEnvironmentDefaults also drops the SDK's default client.
+		client := gatewayClient()
+		if opts.TokenFile != "" && !opts.AllowInsecureCredentialForwarding {
+			// http.Client follows redirects itself; a credential-bearing
+			// request must not be redirected down to plaintext.
+			client.CheckRedirect = httpsOnlyRedirect
+		}
+		reqOpts = append(reqOpts, option.WithHTTPClient(client))
 	}
-	return &Model{client: anthropic.NewClient(reqOpts...), modelID: opts.ModelID}
+	return &Model{
+		client:          anthropic.NewClient(reqOpts...),
+		modelID:         opts.ModelID,
+		cachePrompts:    opts.CachePrompts,
+		fullToolSchemas: opts.FullToolSchemas,
+	}
 }
 
-// passthroughMiddleware forwards the request unchanged. It exists only to
-// satisfy the SDK's keyless-request guard (see [New]).
-func passthroughMiddleware(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
-	return next(req)
+// bearerFromFile returns middleware that sets Authorization from path on every
+// request. A read failure is returned rather than sent as an empty header, so
+// the cause appears as a missing token instead of a bare 401 from the gateway.
+// A plaintext destination is refused before the header is set unless the dev
+// escape hatch is on.
+func bearerFromFile(path string, allowInsecure bool) option.Middleware {
+	return func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		token, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("reading gateway token %s: %w", path, err)
+		}
+		trimmed := strings.TrimSpace(string(token))
+		if trimmed == "" {
+			return nil, fmt.Errorf("gateway token %s is empty", path)
+		}
+		if !allowInsecure && !strings.EqualFold(req.URL.Scheme, "https") {
+			scheme := req.URL.Scheme
+			if scheme == "" {
+				scheme = "no scheme"
+			}
+			return nil, fmt.Errorf("refusing to send the gateway token to %s over %s: credentials require https",
+				req.URL.Hostname(), scheme)
+		}
+		req.Header.Set("Authorization", "Bearer "+trimmed)
+		return next(req)
+	}
+}
+
+// gatewayClient is the client for gateway requests. It keeps the
+// response-header timeout of the SDK's default client, which it replaces.
+func gatewayClient() *http.Client {
+	client := &http.Client{}
+	if t, ok := http.DefaultTransport.(*http.Transport); ok {
+		t = t.Clone()
+		t.ResponseHeaderTimeout = responseHeaderTimeout
+		client.Transport = t
+	}
+	return client
+}
+
+// httpsOnlyRedirect refuses a credential-bearing redirect that downgrades to
+// plaintext, preserving Go's default ten-hop cap.
+func httpsOnlyRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("refusing to follow a credential-bearing redirect to %s over %s",
+			req.URL.Hostname(), req.URL.Scheme)
+	}
+	return nil
 }
 
 // ModelID implements [agentcore.Model].
@@ -94,9 +181,12 @@ func (m *Model) ModelID() string { return m.modelID }
 // request, emits text deltas as they arrive, then emits one tool call per
 // tool_use block and a terminal step-finish carrying normalized usage.
 func (m *Model) Stream(ctx context.Context, req agentcore.Request) (agentcore.StreamReader, error) {
-	params, err := buildParams(m.modelID, req)
+	params, err := buildParams(m.modelID, req, m.fullToolSchemas)
 	if err != nil {
 		return nil, err
+	}
+	if m.cachePrompts {
+		markCacheBreakpoints(&params)
 	}
 
 	reqOpts := make([]option.RequestOption, 0, len(req.Headers)+1)
@@ -293,7 +383,7 @@ func mapStopReason(reason anthropic.StopReason) agentcore.FinishReason {
 }
 
 // buildParams converts an [agentcore.Request] into Anthropic message params.
-func buildParams(modelID string, req agentcore.Request) (anthropic.MessageNewParams, error) {
+func buildParams(modelID string, req agentcore.Request, fullToolSchemas bool) (anthropic.MessageNewParams, error) {
 	maxTokens := int64(req.MaxOutputTokens)
 	if maxTokens <= 0 {
 		maxTokens = DefaultMaxTokens
@@ -307,7 +397,7 @@ func buildParams(modelID string, req agentcore.Request) (anthropic.MessageNewPar
 		params.System = []anthropic.TextBlockParam{{Text: req.System}}
 	}
 	for _, def := range req.Tools {
-		tool, err := toolParam(def)
+		tool, err := toolParam(def, fullToolSchemas)
 		if err != nil {
 			return anthropic.MessageNewParams{}, err
 		}
@@ -317,6 +407,34 @@ func buildParams(modelID string, req agentcore.Request) (anthropic.MessageNewPar
 		params.Messages = append(params.Messages, messageParam(msg))
 	}
 	return params, nil
+}
+
+// markCacheBreakpoints places up to three of the four permitted cache
+// breakpoints: after the tools, after the system prompt, and on the final block
+// of the conversation. The agent loop resends the whole history on every step,
+// so the final breakpoint lets each step read the previous step's prefix from
+// the cache instead of paying full price for it again.
+func markCacheBreakpoints(params *anthropic.MessageNewParams) {
+	if n := len(params.Tools); n > 0 {
+		if cc := params.Tools[n-1].GetCacheControl(); cc != nil {
+			*cc = anthropic.NewCacheControlEphemeralParam()
+		}
+	}
+	if n := len(params.System); n > 0 {
+		params.System[n-1].CacheControl = anthropic.NewCacheControlEphemeralParam()
+	}
+	for i := len(params.Messages) - 1; i >= 0; i-- {
+		if n := len(params.Messages[i].Content); n > 0 {
+			last := params.Messages[i].Content[n-1]
+			if last.OfText != nil && last.OfText.Text == "" {
+				return
+			}
+			if cc := last.GetCacheControl(); cc != nil {
+				*cc = anthropic.NewCacheControlEphemeralParam()
+			}
+			return
+		}
+	}
 }
 
 // messageParam converts one [agentcore.Message] into an Anthropic
@@ -369,8 +487,9 @@ func toolResultBlocks(content []agentcore.ContentPart) []anthropic.ContentBlockP
 }
 
 // toolParam converts a tool definition into an Anthropic ToolParam,
-// extracting the JSON-Schema properties/required from the raw input schema.
-func toolParam(def agentcore.ToolDefinition) (anthropic.ToolParam, error) {
+// extracting the JSON-Schema properties/required from the raw input schema. With
+// fullSchema the schema's other top-level keys are sent too.
+func toolParam(def agentcore.ToolDefinition, fullSchema bool) (anthropic.ToolParam, error) {
 	var schema struct {
 		Properties any      `json:"properties"`
 		Required   []string `json:"required"`
@@ -383,6 +502,16 @@ func toolParam(def agentcore.ToolDefinition) (anthropic.ToolParam, error) {
 	tool := anthropic.ToolParam{
 		Name:        def.Name,
 		InputSchema: anthropic.ToolInputSchemaParam{Properties: schema.Properties, Required: schema.Required},
+	}
+	if fullSchema && len(def.InputSchema) > 0 {
+		var extra map[string]any
+		if err := json.Unmarshal(def.InputSchema, &extra); err != nil {
+			return anthropic.ToolParam{}, err
+		}
+		for _, sent := range []string{"type", "properties", "required"} {
+			delete(extra, sent)
+		}
+		tool.InputSchema.ExtraFields = extra
 	}
 	if def.Description != "" {
 		tool.Description = anthropic.String(def.Description)

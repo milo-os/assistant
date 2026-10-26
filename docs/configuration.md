@@ -29,8 +29,9 @@ Environment variables, model backends, and the authentication/authorization seam
 | `MODEL_MODE` | `anthropic` if key else `mock` | `anthropic` \| `mock` \| `gateway` |
 | `ANTHROPIC_API_KEY` | — | Required when `MODEL_MODE=anthropic` |
 | `ANTHROPIC_MODEL` | `claude-sonnet-4-6` | Anthropic model id |
-| `GATEWAY_URL` | — | Required when `MODEL_MODE=gateway`; Envoy AI Gateway (OpenAI-compatible) base URL. **Must be `https://`**: this is where caller identity is forwarded for MCP traffic and where `GATEWAY_TOKEN_FILE` travels, so a plaintext URL is refused at boot |
+| `GATEWAY_URL` | — | Required when `MODEL_MODE=gateway`; Envoy AI Gateway base URL. **Must be `https://`**: this is where caller identity is forwarded for MCP traffic and where `GATEWAY_TOKEN_FILE` travels, so a plaintext URL is refused at boot |
 | `GATEWAY_MODEL` | `patch-stub-v1` | Model name the gateway routes to the upstream |
+| `GATEWAY_SCHEMA` | `openai` | API spoken to the gateway in `MODEL_MODE=gateway`: `openai` (Chat Completions) or `anthropic` (Messages). Only `anthropic` gets prompt caching from an Anthropic upstream; see [Gateway mode](#gateway-mode). Setting it under another mode is an error |
 | `GATEWAY_TOKEN_FILE` | — | Path to a bearer token proving which workload is calling the gateway. Re-read per request, so a rotated token keeps working. Not a model credential — the gateway still injects that. Refused on a non-https request unless `ALLOW_INSECURE_CREDENTIAL_FORWARDING` is on |
 | `USAGE_GATEWAY_URL` | — | Usage collector base URL; unset ⇒ emission is a no-op. Must be `https://` when `USAGE_GATEWAY_API_KEY` is set |
 | `USAGE_GATEWAY_API_KEY` | — | Optional `x-api-key` for the collector. A plaintext collector is refused at boot and at emit time unless `ALLOW_INSECURE_CREDENTIAL_FORWARDING` is on |
@@ -143,13 +144,15 @@ per-step usage aggregation, and adapters). Modes:
   exists so the **full** chat path — a provider tool call over real MCP,
   the tool result folded into the final answer, usage reported — is
   provable with **no API key and no model-provider network**.
-- **`gateway`** — `agentcore/openaicompat` over the official `openai-go`,
-  routed through the **Envoy AI Gateway** (see below).
+- **`gateway`** — `agentcore/openaicompat` over the official `openai-go`, or
+  `agentcore/anthropic` when `GATEWAY_SCHEMA=anthropic`, routed through the
+  **Envoy AI Gateway** (see below).
 
 ### Gateway mode
 
 `MODEL_MODE=gateway` points the model client at the Envoy AI Gateway's
-OpenAI-compatible endpoint (`GATEWAY_URL`) with model `GATEWAY_MODEL`. It
+endpoint (`GATEWAY_URL`) with model `GATEWAY_MODEL`, speaking the API that
+`GATEWAY_SCHEMA` names. It
 exercises the production metering/policy path: token usage is counted **at
 the gateway** (`llmRequestCosts`) and upstream credentials are injected
 **by the gateway** (`BackendSecurityPolicy`).
@@ -164,6 +167,25 @@ Two properties this mode guarantees from the service side:
   and `x-datum-agent: patch`, so the gateway can meter and attribute usage
   per consumer. (These are attached only in gateway mode — the service
   never leaks project/conversation ids to the real Anthropic API.)
+
+The schema decides whether prompts are cached:
+
+| `GATEWAY_SCHEMA` | Wire | Prompt caching against Anthropic |
+| --- | --- | --- |
+| `openai` (default) | `/v1/chat/completions` | None. Anthropic serves this through its OpenAI compatibility layer, which does not cache and reports no cache tokens |
+| `anthropic` | `/v1/messages` | Cache breakpoints after the tools, the system prompt and the latest message, so each loop step reads the previous step's prefix at the cached rate |
+
+Under `anthropic`, `GATEWAY_MODEL` is a native model id such as
+`claude-sonnet-5`, and a trailing `/v1` on `GATEWAY_URL` is dropped because the
+client adds `/v1/messages` itself. The gateway must route that model to an
+Anthropic-schema backend. `MODEL_MODE=anthropic` does not cache.
+
+Chat turns run in both the assistant and the API server, and each reads its own
+environment. Set `GATEWAY_SCHEMA` and `GATEWAY_MODEL` on both.
+
+> **Billing:** the input-token meter includes cached reads, and the cache-read
+> meter counts them again. Do not turn this on where both meters are priced for
+> the model in use until the input meter leaves cached reads out.
 
 ### Transport and trust
 
