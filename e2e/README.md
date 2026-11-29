@@ -25,8 +25,8 @@ selftest.
 
 ## Prerequisites
 
-- Node >= 22.18 (native TS stripping for StreamCo), `bun`, `curl`, `jq`.
-- StreamCo deps installed once: `cd e2e/streamco && bun install`.
+- Node >= 22.18 (native TS stripping for StreamCo), `curl`, `jq`.
+- StreamCo deps installed once: `cd e2e/streamco && npm ci`.
 - The assistant service must be runnable from its repo (default boot command
   `bun run start` — override with `ASSISTANT_START_CMD`).
 

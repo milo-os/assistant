@@ -473,6 +473,6 @@ tasks:
       - '{{.TOOL_DIR}}/chainsaw test --config test/e2e/.chainsaw.yaml {{if .CLI_ARGS}}{{.CLI_ARGS}}{{else}}test/e2e/{{end}}'
 
   e2e:local:
-    desc: Wire-level A2A/protocol e2e against locally-booted binaries (bun harness)
+    desc: Wire-level A2A/protocol e2e against locally-booted binaries (Node harness)
     cmds:
       - ./e2e/run-e2e.sh all

@@ -118,10 +118,10 @@ PORTAL_WORKTREE="${PORTAL_WORKTREE:-${OUT}/portal-worktree}"
 ASSISTANT_SERVICE_E2E_URL="${ASSISTANT_SERVICE_E2E_URL:-${ASSISTANT_URL}}"
 ASSISTANT_SERVICE_E2E_TOKEN="${ASSISTANT_SERVICE_E2E_TOKEN:-${GOOD_TOKEN}}"
 # Confirmed with portal-engineer (feat/portal-assistant-client): the route
-# e2e uses bun:test and auto-skips when ASSISTANT_SERVICE_E2E_URL is unset.
-PORTAL_E2E_TEST_CMD="${PORTAL_E2E_TEST_CMD:-bun test app/modules/assistant/client/route.e2e.test.ts}"
-PORTAL_SCOPED_TEST_CMD="${PORTAL_SCOPED_TEST_CMD:-bun test app/modules/assistant app/modules/usage}"
-PORTAL_TYPECHECK_CMD="${PORTAL_TYPECHECK_CMD:-bun run typecheck}"
+# e2e uses vitest and auto-skips when ASSISTANT_SERVICE_E2E_URL is unset.
+PORTAL_E2E_TEST_CMD="${PORTAL_E2E_TEST_CMD:-pnpm exec vitest run app/modules/assistant/client/route.e2e.test.ts}"
+PORTAL_SCOPED_TEST_CMD="${PORTAL_SCOPED_TEST_CMD:-pnpm exec vitest run app/modules/assistant app/modules/usage}"
+PORTAL_TYPECHECK_CMD="${PORTAL_TYPECHECK_CMD:-pnpm run typecheck}"
 PORTAL_PROJECT="${PORTAL_PROJECT:-${PROJECT}}"
 # Pin the portal conversation's contextId so the no-double-metering assertion
 # can bind sink events to exactly this conversation (the portal client sends
@@ -341,8 +341,8 @@ run_consumer_portal() {
     git -C "${CP_REPO}" worktree add --detach "${PORTAL_WORKTREE}" "${PORTAL_BRANCH}" \
       || fail "could not create portal worktree for ${PORTAL_BRANCH}"
   fi
-  ( cd "${PORTAL_WORKTREE}" && bun install --frozen-lockfile ) >"${OUT}/portal-bun-install.log" 2>&1 \
-    || note "bun install in portal worktree had warnings (see ${OUT}/portal-bun-install.log)"
+  ( cd "${PORTAL_WORKTREE}" && pnpm install --frozen-lockfile ) >"${OUT}/portal-install.log" 2>&1 \
+    || note "pnpm install in portal worktree had warnings (see ${OUT}/portal-install.log)"
   # Wipe the sink so the no-double-metering assertion sees only this conversation.
   curl -fsS -X DELETE "${SINK_URL}/events" >/dev/null 2>&1 || true
   log "Portal live-service integration test (A4): ${PORTAL_E2E_TEST_CMD}"
@@ -372,14 +372,14 @@ run_consumers() {
   boot_sink
   boot_assistant
   run_consumer_cli
-  # The portal client-mode sub-leg still runs on bun. NOTE (contract): the portal
+  # The portal client-mode sub-leg runs on Node and pnpm. NOTE (contract): the portal
   # translator (cloud-portal feat/portal-assistant-client) is v0.3-shaped and
   # needs a v1.0 update before it can drive the Go service — a documented
-  # follow-up. Only run it if bun + the branch are present.
-  if command -v bun >/dev/null && git -C "${CP_REPO}" rev-parse --verify "refs/heads/${PORTAL_BRANCH}" >/dev/null 2>&1 && [[ -n "${PORTAL_E2E_TEST_CMD}" ]]; then
+  # follow-up. Only run it if pnpm + the branch are present.
+  if command -v pnpm >/dev/null && git -C "${CP_REPO}" rev-parse --verify "refs/heads/${PORTAL_BRANCH}" >/dev/null 2>&1 && [[ -n "${PORTAL_E2E_TEST_CMD}" ]]; then
     run_consumer_portal
   else
-    note "Portal client-mode leg SKIPPED — bun/branch ${PORTAL_BRANCH} absent, or the portal translator still needs its A2A v1.0 update (follow-up). Ran the CLI leg only."
+    note "Portal client-mode leg SKIPPED — pnpm/branch ${PORTAL_BRANCH} absent, or the portal translator still needs its A2A v1.0 update (follow-up). Ran the CLI leg only."
   fi
 }
 
