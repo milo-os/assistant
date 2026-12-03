@@ -28,14 +28,14 @@ selftest.
 - Node >= 22.18 (native TS stripping for StreamCo), `curl`, `jq`.
 - StreamCo deps installed once: `cd e2e/streamco && npm ci`.
 - The assistant service must be runnable from its repo (default boot command
-  `bun run start` — override with `ASSISTANT_START_CMD`).
+  the `assistant` binary the harness builds, override with `ASSISTANT_START_CMD`).
 
 ## Run
 
 ```
 e2e/run-e2e.sh selftests   # StreamCo + sink standalone selftests (no service needed)
 e2e/run-e2e.sh full        # boot StreamCo + sink + assistant, run the driver
-e2e/run-e2e.sh repo-tests  # bun test + typecheck in the assistant repo
+e2e/run-e2e.sh repo-tests  # go vet + go test in the assistant repo
 e2e/run-e2e.sh all         # full + repo-tests  (default)
 ```
 
@@ -53,7 +53,7 @@ generation is faked.
 | Var | Default | Purpose |
 | --- | --- | --- |
 | `ASSISTANT_REPO` | `/Users/scotwells/repos/milo-os/assistant` | repo to boot |
-| `ASSISTANT_START_CMD` | `bun run start` | boot command run in the repo |
+| `ASSISTANT_START_CMD` | `${GO_BIN_DIR}/assistant` | boot command run in the repo |
 | `ASSISTANT_NO_BOOT` | `0` | `1` = assume an already-running service |
 | `GOOD_TOKEN` / `WRONGPROJ_TOKEN` | minted from the cluster | ServiceAccount tokens for `patch-dev` (allowed) and `patch-dev-unauthorized` (403) |
 | `GOOD_TOKEN` / `WRONGPROJ_TOKEN` | `e2e-token` / `wrong-token` | tokens the driver uses |
