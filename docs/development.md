@@ -9,7 +9,7 @@ for the toolchain version). `go build ./cmd/assistant` produces the
 service binary; `go build ./cmd/patch` produces the `patch` CLI consumer.
 Standard library `net/http` for the mux. Tests and vet use the Go
 toolchain (`go vet ./...`, `go test ./...`). The wire-level acceptance
-harness under `e2e/` runs on bun/Node.
+harness under `e2e/` runs on Node.
 
 ## Dev environment (kind via datum-cloud/test-infra)
 
@@ -56,7 +56,7 @@ sink, `GetTask`/`CancelTask`); TokenReview and SubjectAccessReview against fake 
 usage emitter golden test pinning the billing wire; and the agent
 loop's exit/usage-aggregation rules pinned against the mock model.
 
-The **e2e acceptance harness** (`e2e/`, bun) drives the built binaries
+The **e2e acceptance harness** (`e2e/`, Node) drives the built binaries
 end to end (core + consumers + gateway legs) and byte-diffs the sink
 wire against the recorded golden — see `e2e/E2E-REPORT.md`.
 
@@ -91,7 +91,7 @@ config/               kustomize dev environment (house pattern)
                       (EG HelmRelease extension patch)
 test/e2e/             chainsaw environment tests (env-health, chat-smoke)
 fixtures/             capability-documents.json (sample)
-e2e/                  wire-level A2A acceptance harness (bun/Node)
+e2e/                  wire-level A2A acceptance harness (Node)
 deploy/               Dockerfiles for the dev images
 Taskfile.yaml         dev-environment entrypoints (see the dev-environment section above)
 ```
