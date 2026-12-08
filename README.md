@@ -62,7 +62,10 @@ PATCH_URL=http://localhost:1986 \
 ```
 
 Then ask it to *"Diagnose pipeline p-1 for StreamCo"* and watch it call
-the provider's tool and explain the result. Full walkthrough (and a
+the provider's tool and explain the result. To work on the portal chat
+dock instead, `task dev:ui` serves the plugin's standalone preview on
+http://localhost:7779 against the same cluster (see
+[Portal plugin preview](docs/development.md#portal-plugin-preview)). Full walkthrough (and a
 no-cluster local run) in [docs/development.md](docs/development.md).
 
 Conversations are durable. Browse and resume past threads — this reads the

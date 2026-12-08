@@ -1,6 +1,7 @@
 import { federation } from '@module-federation/vite';
 import react from '@vitejs/plugin-react';
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
+import { devProxy } from './dev-proxy';
 
 // Assistant ("Patch") Portal Plugin — a Module Federation remote loaded by
 // the cloud-portal host at runtime. Structural template: compute's
@@ -20,12 +21,16 @@ import { defineConfig } from 'vite';
 // browser never contacts this origin directly. MF's automatic publicPath makes
 // federated chunks resolve relative to remoteEntry.js, which is what lets them
 // load correctly through that same-origin proxy prefix.
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   server: {
     port: 7779,
     strictPort: true,
     // Allow cross-origin fetches of the manifest/remote during Tier 0/standalone.
     cors: true,
+    // Standalone preview only: stands in for the portal's same-origin chat
+    // and apiserver routes. See dev-proxy.ts. ASSISTANT_* variables come from
+    // the process environment or a git-ignored .env.local.
+    proxy: devProxy(loadEnv(mode, process.cwd(), 'ASSISTANT_')),
   },
   preview: {
     port: 7779,
@@ -102,4 +107,4 @@ export default defineConfig({
       },
     }),
   ],
-});
+}));

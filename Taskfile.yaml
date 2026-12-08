@@ -10,6 +10,7 @@
 # Quickstart:
 #   task dev:setup      # cluster + images + full stack + telemetry (fixture capabilities)
 #   task dev:forward    # port-forward the assistant to localhost:1986
+#   task dev:ui         # the portal plugin's standalone preview on localhost:7779
 #   task e2e            # chainsaw environment tests
 #   task dev:redeploy   # fast loop: rebuild image, roll the assistant
 version: '3'
@@ -322,6 +323,47 @@ tasks:
       - kubectl -n {{.NS}} port-forward svc/assistant 1986:7820 &
         kubectl -n {{.EG_NS}} port-forward svc/patch-ai-gateway 1987:80 &
         wait
+
+  dev:ui:
+    desc: >-
+      Run the portal plugin's standalone preview (ui/consumer) against the dev
+      cluster at http://localhost:7779, able to list, read and send. Mints a
+      patch-dev token, proxies reads to the kind kube-apiserver and sends to the
+      A2A server (auto-forwarding it like dev:chat), then starts Vite. Override
+      with ASSISTANT_APISERVER_URL, ASSISTANT_CHAT_URL and ASSISTANT_DEV_TOKEN to
+      use another backend; PROJECT= picks the project.
+    silent: true
+    env:
+      KUBECONFIG: '{{.KUBECONFIG_PATH}}'
+      PATCH_URL: '{{.PATCH_URL}}'
+    cmds:
+      - |
+        set -e
+        if [ -z "$ASSISTANT_DEV_TOKEN" ]; then
+          # Same dev caller identity as dev:chat, held for a working session.
+          ASSISTANT_DEV_TOKEN="${PATCH_TOKEN:-$(kubectl -n {{.NS}} create token patch-dev --duration=8h)}"
+        fi
+        if [ -z "$ASSISTANT_APISERVER_URL" ]; then
+          # Reads go through the kind kube-apiserver, which aggregates
+          # assistant.miloapis.com. Its CA is self-signed, so skip verification
+          # for this default only.
+          ASSISTANT_APISERVER_URL="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
+          export ASSISTANT_APISERVER_INSECURE=1
+        fi
+        export ASSISTANT_CHAT_URL="${ASSISTANT_CHAT_URL:-$PATCH_URL}"
+        export ASSISTANT_DEV_TOKEN ASSISTANT_APISERVER_URL
+        export VITE_ASSISTANT_PROJECT="{{.PROJECT}}"
+        if [ "$ASSISTANT_CHAT_URL" = "{{.PATCH_URL}}" ] && ! curl -sf -m 2 -o /dev/null "$ASSISTANT_CHAT_URL/healthz" 2>/dev/null; then
+          echo "→ port-forwarding svc/assistant → localhost:1986 …"
+          kubectl -n {{.NS}} port-forward svc/assistant 1986:7820 >/dev/null 2>&1 &
+          PF_PID=$!
+          trap 'kill $PF_PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do curl -sf -m 2 -o /dev/null "$ASSISTANT_CHAT_URL/healthz" 2>/dev/null && break; sleep 0.5; done
+        fi
+        cd ui/consumer
+        [ -d node_modules ] || npm ci
+        echo "→ preview at http://localhost:7779 (project {{.PROJECT}}; reads via $ASSISTANT_APISERVER_URL, sends via $ASSISTANT_CHAT_URL)"
+        npx vite
 
   dev:chat:
     desc: >-
