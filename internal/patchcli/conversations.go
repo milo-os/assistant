@@ -292,8 +292,9 @@ func conversationsPagePath(project string, archived bool, token string) string {
 // listAllConversations reads every conversation on one side of the archive,
 // following metadata.continue until the server stops sending one. Before
 // paging, the server cut every listing off at 100 without saying so
-// (milo-os/assistant#100). An older server ignores limit beyond its cap and
-// never sends continue, so against one this reads the single page it serves.
+// (milo-os/assistant#100). A server from before paging honors any limit with
+// no cap and never sends continue, so against one this reads a single page of
+// up to listPageSize rows (500, more than the 100 it read before) and stops.
 //
 // The result is one list with no continue of its own, in the server's order,
 // newest activity first. Errors are rendered for a person to read.
