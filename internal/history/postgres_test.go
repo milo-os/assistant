@@ -186,3 +186,33 @@ func TestPostgresStoreMigratesRowsWrittenBeforeTurnStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestPostgresStoreReplayCapCountsOnlyCompletedTurns pins that interrupted
+// and failed turns do not use up the replay window: with room for two turns,
+// two completed turns followed by three failed ones still replay both.
+func TestPostgresStoreReplayCapCountsOnlyCompletedTurns(t *testing.T) {
+	url := testdb.URL(t)
+	ctx := context.Background()
+	s, err := NewPostgresStore(ctx, url, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(s.Close)
+	s.maxRecentTurns = 2
+	project := "proj-replaycap-" + uniqueSuffix(t)
+	contextID := "ctx-replaycap-" + uniqueSuffix(t)
+
+	appendTurns(t, s, project, contextID, 1, 2)
+	for i := 0; i < 3; i++ {
+		if err := s.Append(ctx, project, contextID, Turn{UserText: fmt.Sprintf("f%d", i), Status: TurnFailed}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	turns, err := s.Turns(ctx, project, contextID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := userTexts(turns); got != "u1 u2" {
+		t.Fatalf("replayed %q, want u1 u2", got)
+	}
+}

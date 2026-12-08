@@ -295,6 +295,32 @@ func TestEmptyAnswerFailsVisibly(t *testing.T) {
 	})
 }
 
+// TestToolsThenNoAnswerFails is the staging turn in #69 as the user saw it:
+// tool activity, then no reply. Running tools is not an answer, so the turn
+// fails rather than completing blank.
+func TestToolsThenNoAnswerFails(t *testing.T) {
+	model := &scriptedModel{script: []scriptedReply{
+		{parts: []agentcore.StreamPart{
+			{Kind: agentcore.StreamPartToolCall, ToolCall: &agentcore.ToolCall{ID: "c1", Name: "lookup", Input: []byte(`{}`)}},
+			{Kind: agentcore.StreamPartStepFinish, FinishReason: agentcore.FinishToolCalls},
+		}},
+		emptyReply(),
+	}}
+	conv := New(Deps{Model: model, ModelMode: "mock", Emitter: noopEmitter()})
+	stream := conv.Run(context.Background(), Params{UserText: "check it", ProjectName: "demo-project", ContextID: "conv-tools"})
+	events := drainEvents(t, stream)
+	sawTool := false
+	for _, e := range events {
+		sawTool = sawTool || e.Kind == EventToolCall
+	}
+	if !sawTool {
+		t.Fatalf("events = %+v, want the tool call shown", events)
+	}
+	if r := stream.Result(); r.State != StateFailed || r.Error != errEmptyAnswer {
+		t.Fatalf("result = %s %q, want failed %q", r.State, r.Error, errEmptyAnswer)
+	}
+}
+
 // TestEmptyAnswerWithoutHistoryStillFails pins the #69 result on its own: no
 // store configured, the turn still reports failure rather than success.
 func TestEmptyAnswerWithoutHistoryStillFails(t *testing.T) {

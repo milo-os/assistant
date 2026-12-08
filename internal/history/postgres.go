@@ -237,9 +237,10 @@ func (s *PostgresStore) Close() { s.pool.Close() }
 // apiserver's readyz check.
 func (s *PostgresStore) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
-// Turns implements [Store]: the replayable turns among the conversation's
-// newest turns (bounded by DefaultMaxRecentTurns), oldest first, reconstructed from the message rows
-// by seq arithmetic. An incomplete pair at the window's old edge is dropped.
+// Turns implements [Store]: the conversation's newest replayable turns
+// (bounded by DefaultMaxRecentTurns), oldest first, reconstructed from the
+// message rows by seq arithmetic. An incomplete pair at the window's old edge
+// is dropped.
 func (s *PostgresStore) Turns(ctx context.Context, projectName, contextID string) ([]Turn, error) {
 	w, err := s.Window(ctx, projectName, contextID)
 	return w.Turns, err
@@ -261,9 +262,11 @@ func (s *PostgresStore) Window(ctx context.Context, projectName, contextID strin
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return Window{}, fmt.Errorf("conversation store: load compaction count: %w", err)
 	}
+	// Only completed rows are read, so a run of interrupted or failed turns
+	// does not use up the maxRecentTurns budget and shrink what is replayed.
 	rows, err := s.pool.Query(ctx,
 		`SELECT seq, role, content, status FROM messages
-		 WHERE project_name = $1 AND context_id = $2
+		 WHERE project_name = $1 AND context_id = $2 AND status = 'completed'
 		 ORDER BY seq DESC LIMIT $3`,
 		projectName, contextID, s.maxRecentTurns*2)
 	if err != nil {

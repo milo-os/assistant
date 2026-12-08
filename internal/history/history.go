@@ -49,8 +49,10 @@ type Reader interface {
 	// GetConversation returns one conversation's metadata, or
 	// [ErrConversationNotFound] if the (project, context) key is unknown.
 	GetConversation(ctx context.Context, projectName, contextID string) (Conversation, error)
-	// Messages returns a conversation's messages, oldest first (ascending seq).
-	// An unknown conversation yields nil, nil.
+	// Messages returns a conversation's messages, oldest first (ascending seq),
+	// including interrupted and failed turns, each message carrying its
+	// turn's [TurnStatus]. Turns a compaction replaced are gone (see
+	// [Store.Compact]). An unknown conversation yields nil, nil.
 	Messages(ctx context.Context, projectName, contextID string) ([]Message, error)
 }
 
@@ -274,9 +276,7 @@ type Store interface {
 	// including through with summary. Turns after through stay, in order,
 	// after the summary — including turns appended since the caller read the
 	// [Window] it computed through from, so a turn recorded while the summary
-	// was being generated is never lost. Turns at or before through that the
-	// window left out (interrupted or failed ones) are replaced too. The
-	// summary is stored as completed whatever its Status says. through is 0 to replace nothing (the
+	// was being generated is never lost. through is 0 to replace nothing (the
 	// summary is prepended), and past the conversation's newest position it
 	// is [ErrCompactRange] with nothing changed. compactions is the
 	// [Window.Compactions] of that same read: if the conversation has been
@@ -285,6 +285,14 @@ type Store interface {
 	// renumbered densely from 1 afterwards and the compaction count goes up
 	// by one. Used only by the summarization compaction step
 	// (internal/agent); never called from the normal chat Append path.
+	//
+	// The summary is stored as completed whatever its Status says. Turns at
+	// or before through that the window left out, the interrupted and failed
+	// ones, are deleted with the rest and are not in the summary, which never
+	// saw them. That matches what the user already loses at compaction: the
+	// completed turns in the range leave the transcript too, replaced by the
+	// summary. Compaction only reaches the oldest turns of a conversation
+	// long enough to near the replay budget.
 	Compact(ctx context.Context, projectName, contextID string, summary Turn, through, compactions int64) error
 	Renamer
 }
