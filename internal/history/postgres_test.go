@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/milo-os/assistant/internal/testdb"
 )
@@ -110,5 +113,76 @@ func TestPostgresStoreCapsStoredContentLength(t *testing.T) {
 	if len(turns[0].UserText) != MaxStoredContentLen || len(turns[0].AssistantText) != MaxStoredContentLen {
 		t.Fatalf("content not capped: user=%d assistant=%d, want %d",
 			len(turns[0].UserText), len(turns[0].AssistantText), MaxStoredContentLen)
+	}
+}
+
+// TestPostgresStoreMigratesRowsWrittenBeforeTurnStatus pins the upgrade path:
+// a database whose messages table predates the status column gets it on open,
+// and its existing rows, which were only ever written for completed turns,
+// read back as completed and stay in replay. It runs in a schema of its own so
+// the old table shape does not collide with the shared one.
+func TestPostgresStoreMigratesRowsWrittenBeforeTurnStatus(t *testing.T) {
+	url := testdb.URL(t)
+	ctx := context.Background()
+	schemaName := "legacy_" + strings.ReplaceAll(uniqueSuffix(t), "-", "_")
+
+	admin, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = admin.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+schemaName+` CASCADE`)
+		_ = admin.Close(context.Background())
+	})
+	if _, err := admin.Exec(ctx, `CREATE SCHEMA `+schemaName); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.Exec(ctx, `SET search_path TO `+schemaName); err != nil {
+		t.Fatal(err)
+	}
+	// Every statement before the status column, then one turn written the
+	// way the old Append wrote it.
+	for _, stmt := range schema[:len(schema)-1] {
+		if _, err := admin.Exec(ctx, stmt); err != nil {
+			t.Fatalf("old schema: %v", err)
+		}
+	}
+	if _, err := admin.Exec(ctx,
+		`INSERT INTO conversations (project_name, context_id, turn_count) VALUES ('p', 'c', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.Exec(ctx,
+		`INSERT INTO messages (project_name, context_id, seq, role, content)
+		 VALUES ('p', 'c', 1, 'user', 'old question'), ('p', 'c', 2, 'assistant', 'old answer')`); err != nil {
+		t.Fatal(err)
+	}
+
+	sep := "?"
+	if strings.Contains(url, "?") {
+		sep = "&"
+	}
+	s, err := NewPostgresStore(ctx, url+sep+"search_path="+schemaName, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("open on the old schema: %v", err)
+	}
+	t.Cleanup(s.Close)
+
+	turns, err := s.Turns(ctx, "p", "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 1 || turns[0].UserText != "old question" || turns[0].Status != TurnCompleted {
+		t.Fatalf("turns = %+v, want the old turn replayed as completed", turns)
+	}
+	msgs, err := s.Messages(ctx, "p", "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 || msgs[0].Status != TurnCompleted || msgs[1].Status != TurnCompleted {
+		t.Fatalf("messages = %+v, want both completed", msgs)
+	}
+	// And the migrated table takes new statuses.
+	if err := s.Append(ctx, "p", "c", Turn{UserText: "new", Status: TurnInterrupted}); err != nil {
+		t.Fatal(err)
 	}
 }

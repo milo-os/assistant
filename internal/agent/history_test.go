@@ -120,8 +120,9 @@ func TestHistoryIsolation(t *testing.T) {
 	}
 }
 
-// TestHistorySkipsFailedTurns: a failed run is not recorded, so it never
-// pollutes later prompts with a half-exchange.
+// TestHistorySkipsFailedTurns: a failed run is stored (see
+// turn_status_test.go) but never replayed, so it does not pollute later
+// prompts with a half-exchange.
 func TestHistorySkipsFailedTurns(t *testing.T) {
 	model := &recordingModel{fail: true}
 	conv := New(Deps{Model: model, ModelMode: "mock", Emitter: noopEmitter(),

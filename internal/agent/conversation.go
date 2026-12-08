@@ -528,6 +528,12 @@ const (
 	errClosedEarly     = "the turn was closed before it finished"
 )
 
+// errEmptyAnswer is the message a turn ends with when the run finished
+// without producing any answer: no text, no plan and no question. Reporting
+// it as completed would show the user a blank reply with no way to tell it
+// went wrong.
+const errEmptyAnswer = "the assistant finished without an answer"
+
 // failedStream returns a Stream that yields no events and finalizes as
 // [StateFailed] with msg, for a turn that cannot start at all. It still
 // records the turn metric and meters nothing, like any other failed turn.
@@ -1023,7 +1029,8 @@ func (s *Stream) Result() Result {
 // finalizes the run (metering + session close) if that has not happened yet.
 //
 // A Close before the run reached its terminal part ends the turn canceled, so
-// a partial answer is neither reported as completed nor stored in history.
+// a partial answer is not reported as completed, and is stored as interrupted
+// rather than replayed to the model.
 func (s *Stream) Close() error {
 	_ = s.inner.Close()
 	if !s.finalized && s.state == stateRunning {
@@ -1041,6 +1048,14 @@ func (s *Stream) finalize() {
 		return
 	}
 	s.finalized = true
+
+	// A run that finished with nothing to show did not answer the user.
+	// Settle that before anything reports the state, so the metric, the span,
+	// the stored turn and the result all say failed.
+	if s.state == StateCompleted && s.answer() == "" {
+		s.state = StateFailed
+		s.errMsg = errEmptyAnswer
+	}
 
 	// Release the per-turn deadline timer now that the run is done. Metering
 	// below runs on a cancel-immune context, so this cannot cut it short.
@@ -1083,15 +1098,9 @@ func (s *Stream) finalize() {
 	}
 }
 
-// recordHistory appends the finished exchange to conversation memory. Only a
-// completed turn with an actual answer is worth remembering: a failed or
-// canceled run produced nothing the user saw as an answer, and recording it
-// would replay a half-exchange into every later prompt.
-func (s *Stream) recordHistory() {
-	store := s.conv.deps.History
-	if store == nil || s.params.ContextID == "" || s.state != StateCompleted {
-		return
-	}
+// answer is what the turn showed the user as its reply: the streamed text,
+// then any plans and the question it ended on, in the form they are stored.
+func (s *Stream) answer() string {
 	answer := s.text.String()
 	for _, p := range s.plans {
 		answer = strings.TrimSpace(answer + "\n\n" + planText(p))
@@ -1099,11 +1108,39 @@ func (s *Stream) recordHistory() {
 	if s.choices != nil {
 		answer = strings.TrimSpace(answer + "\n\n" + choicesText(*s.choices))
 	}
-	if answer == "" {
+	return answer
+}
+
+// turnStatus maps a settled turn state to the status it is stored with. A
+// canceled turn (stopped, disconnected, or out of time) is interrupted.
+func turnStatus(state State) history.TurnStatus {
+	switch state {
+	case StateCompleted:
+		return history.TurnCompleted
+	case StateCanceled:
+		return history.TurnInterrupted
+	default:
+		return history.TurnFailed
+	}
+}
+
+// recordHistory appends the finished exchange to conversation history,
+// whatever its outcome, so the user's question and any partial answer survive
+// a reload. The stored status keeps an interrupted or failed turn out of the
+// model's replay (see [history.Turn.Replayable]): a half-exchange would make
+// every later answer worse. Only a turn with nothing at all to show, no
+// question and no answer, is skipped.
+func (s *Stream) recordHistory() {
+	store := s.conv.deps.History
+	if store == nil || s.params.ContextID == "" {
+		return
+	}
+	answer := s.answer()
+	if answer == "" && s.params.UserText == "" {
 		return
 	}
 	err := store.Append(context.WithoutCancel(s.ctx), s.params.ProjectName, s.params.ContextID,
-		history.Turn{UserText: s.params.UserText, AssistantText: answer})
+		history.Turn{UserText: s.params.UserText, AssistantText: answer, Status: turnStatus(s.state)})
 	if err != nil {
 		s.conv.logger.Warn("agent.history.append_failed",
 			"projectName", s.params.ProjectName, "contextId", s.params.ContextID, "error", err.Error())

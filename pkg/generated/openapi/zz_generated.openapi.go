@@ -683,6 +683,13 @@ func schema_pkg_apis_assistant_v1alpha1_ConversationMessage(ref common.Reference
 							Format:  "",
 						},
 					},
+					"status": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Status is how the turn this message belongs to ended. A completed turn was answered in full. An interrupted one was stopped, lost its connection or ran out of time, and a failed one ended in an error or with no answer; for both, content holds whatever partial answer was produced. Clients that predate this field read every message as completed.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
 					"createdAt": {
 						SchemaProps: spec.SchemaProps{
 							Ref: ref(v1.Time{}.OpenAPIModelName()),

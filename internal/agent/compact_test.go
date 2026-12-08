@@ -212,7 +212,7 @@ func TestCompactDeletesASkippedTurnAtTheBoundary(t *testing.T) {
 	if err := raw.Append(ctx, params.ProjectName, params.ContextID, history.Turn{}); err != nil {
 		t.Fatal(err)
 	}
-	kept := []history.Turn{{UserText: "kept 1", AssistantText: "a"}, {UserText: "kept 2", AssistantText: "b"}}
+	kept := []history.Turn{{UserText: "kept 1", AssistantText: "a", Status: history.TurnCompleted}, {UserText: "kept 2", AssistantText: "b", Status: history.TurnCompleted}}
 	for _, turn := range kept {
 		if err := raw.Append(ctx, params.ProjectName, params.ContextID, turn); err != nil {
 			t.Fatal(err)
@@ -391,7 +391,7 @@ func TestCompactStoreFailureFallsOpenOnAutomaticPath(t *testing.T) {
 func TestCompactKeepsTurnAppendedDuringSummarize(t *testing.T) {
 	store := newSpyStore()
 	params := Params{ProjectName: "demo-project", ContextID: "conv-inflight"}
-	late := history.Turn{UserText: "late question", AssistantText: "late answer"}
+	late := history.Turn{UserText: "late question", AssistantText: "late answer", Status: history.TurnCompleted}
 	model := &compactModel{}
 	model.duringSummarize = func() {
 		if err := store.Append(context.Background(), params.ProjectName, params.ContextID, late); err != nil {

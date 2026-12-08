@@ -388,8 +388,8 @@ func storeConformance(t *testing.T, newStore func(t *testing.T) interface {
 		}
 		summary := NewSummaryTurn("digest of u1-u3")
 		keep := []Turn{
-			{UserText: "u4", AssistantText: "a4"},
-			{UserText: "u5", AssistantText: "a5"},
+			{UserText: "u4", AssistantText: "a4", Status: TurnCompleted},
+			{UserText: "u5", AssistantText: "a5", Status: TurnCompleted},
 		}
 		if err := s.Compact(ctx, project, contextID, summary, 3, 0); err != nil {
 			t.Fatal(err)
@@ -755,6 +755,146 @@ func storeConformance(t *testing.T, newStore func(t *testing.T) interface {
 		}
 		if turns, err := s.Turns(ctx, project, contextID); err != nil || userTexts(turns) != "[conversation summary] u4 u5" {
 			t.Fatalf("turns after compaction across a gap = %q, %v", userTexts(turns), err)
+		}
+	})
+
+	t.Run("interrupted and failed turns are kept but not replayed", func(t *testing.T) {
+		s := newStore(t)
+		project, contextID := fresh("status")
+		for _, turn := range []Turn{
+			{UserText: "u1", AssistantText: "a1"}, // no status: completed
+			{UserText: "u2", AssistantText: "partial a2", Status: TurnInterrupted},
+			{UserText: "u3", AssistantText: "", Status: TurnFailed},
+			{UserText: "u4", AssistantText: "a4", Status: TurnCompleted},
+		} {
+			if err := s.Append(ctx, project, contextID, turn); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Replay: only the completed turns, at their real positions.
+		w, err := s.Window(ctx, project, contextID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := userTexts(w.Turns); got != "u1 u4" {
+			t.Fatalf("window turns = %s, want u1 u4", got)
+		}
+		if len(w.Positions) != 2 || w.Positions[0] != 1 || w.Positions[1] != 4 || w.Head != 4 {
+			t.Fatalf("positions = %v head = %d, want [1 4] head 4", w.Positions, w.Head)
+		}
+		for _, turn := range w.Turns {
+			if turn.Status != TurnCompleted {
+				t.Fatalf("replayed turn %q has status %q, want completed", turn.UserText, turn.Status)
+			}
+		}
+
+		// What the user sees: every turn, each message with its turn's status.
+		msgs, err := s.Messages(ctx, project, contextID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []struct {
+			role, content string
+			status        TurnStatus
+		}{
+			{"user", "u1", TurnCompleted}, {"assistant", "a1", TurnCompleted},
+			{"user", "u2", TurnInterrupted}, {"assistant", "partial a2", TurnInterrupted},
+			{"user", "u3", TurnFailed}, {"assistant", "", TurnFailed},
+			{"user", "u4", TurnCompleted}, {"assistant", "a4", TurnCompleted},
+		}
+		if len(msgs) != len(want) {
+			t.Fatalf("got %d messages, want %d: %+v", len(msgs), len(want), msgs)
+		}
+		for i, w := range want {
+			m := msgs[i]
+			if m.Seq != int64(i+1) || m.Role != w.role || m.Content != w.content || m.Status != w.status {
+				t.Fatalf("message %d = %+v, want seq %d %s %q %s", i, m, i+1, w.role, w.content, w.status)
+			}
+		}
+
+		conv, err := s.GetConversation(ctx, project, contextID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conv.TurnCount != 4 || conv.Title != "u1" {
+			t.Fatalf("conversation = %+v, want 4 turns titled u1", conv)
+		}
+	})
+
+	t.Run("a conversation whose only turn failed is listed and readable", func(t *testing.T) {
+		s := newStore(t)
+		project, contextID := fresh("onlyfail")
+		if err := s.Append(ctx, project, contextID, Turn{UserText: "a long question", Status: TurnFailed}); err != nil {
+			t.Fatal(err)
+		}
+		w, err := s.Window(ctx, project, contextID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(w.Turns) != 0 || w.Head != 0 {
+			t.Fatalf("window = %+v, want nothing to replay", w)
+		}
+		convs, err := s.ListConversations(ctx, project, ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(convs) != 1 || convs[0].ContextID != contextID || convs[0].Title != "a long question" || convs[0].TurnCount != 1 {
+			t.Fatalf("listing = %+v, want the conversation titled by its question", convs)
+		}
+		msgs, err := s.Messages(ctx, project, contextID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(msgs) != 2 || msgs[0].Content != "a long question" || msgs[0].Status != TurnFailed || msgs[1].Status != TurnFailed {
+			t.Fatalf("messages = %+v, want the question and an empty failed answer", msgs)
+		}
+	})
+
+	t.Run("an unknown turn status is refused and nothing is stored", func(t *testing.T) {
+		s := newStore(t)
+		project, contextID := fresh("badstatus")
+		err := s.Append(ctx, project, contextID, Turn{UserText: "u", AssistantText: "a", Status: "paused"})
+		if !errors.Is(err, ErrInvalidTurnStatus) {
+			t.Fatalf("err = %v, want ErrInvalidTurnStatus", err)
+		}
+		if _, err := s.GetConversation(ctx, project, contextID); !errors.Is(err, ErrConversationNotFound) {
+			t.Fatalf("GetConversation err = %v, want not found", err)
+		}
+	})
+
+	t.Run("compaction keeps a later interrupted turn out of replay", func(t *testing.T) {
+		s := newStore(t)
+		project, contextID := fresh("statuscompact")
+		appendTurns(t, s, project, contextID, 1, 3)
+		if err := s.Append(ctx, project, contextID, Turn{UserText: "u4", AssistantText: "half", Status: TurnInterrupted}); err != nil {
+			t.Fatal(err)
+		}
+		appendTurns(t, s, project, contextID, 5, 5)
+		w, err := s.Window(ctx, project, contextID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Compact(ctx, project, contextID, NewSummaryTurn("digest"), w.Positions[1], w.Compactions); err != nil {
+			t.Fatal(err)
+		}
+		turns, err := s.Turns(ctx, project, contextID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := userTexts(turns); got != "[conversation summary] u3 u5" {
+			t.Fatalf("replay after compact = %s, want summary,u3,u5", got)
+		}
+		msgs, err := s.Messages(ctx, project, contextID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var statuses []string
+		for _, m := range msgs {
+			statuses = append(statuses, m.Role+":"+string(m.Status))
+		}
+		if got := strings.Join(statuses, ","); got != "summary:completed,user:completed,assistant:completed,user:interrupted,assistant:interrupted,user:completed,assistant:completed" {
+			t.Fatalf("messages after compact = %s", got)
 		}
 	})
 

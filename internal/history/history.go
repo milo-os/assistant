@@ -29,11 +29,14 @@ var ErrConversationNotFound = errors.New("conversation not found")
 
 // Message is a single stored message row, exposed to the read view
 // (apiserver messages subresource). seq is the absolute 1-based message index
-// within the conversation.
+// within the conversation. Status is the outcome of the turn the message
+// belongs to, so both the question and the answer of an interrupted turn
+// read as interrupted; a summary message is always [TurnCompleted].
 type Message struct {
 	Seq       int64
 	Role      string
 	Content   string
+	Status    TurnStatus
 	CreatedAt time.Time
 }
 
@@ -64,11 +67,56 @@ var ErrCompactRange = errors.New("compaction position outside the conversation")
 // nothing. It means another compaction already ran.
 var ErrCompactStale = errors.New("conversation compacted since the window was read")
 
-// Turn is one completed exchange: what the user said and what the assistant
-// answered.
+// TurnStatus is how a stored turn ended. Every turn is stored, whatever its
+// outcome, so the user's question is never lost; only [TurnCompleted] turns
+// are replayed to the model (see [Store.Window]).
+type TurnStatus string
+
+const (
+	// TurnCompleted is a turn that ran to its end with an answer. It is what
+	// the zero value means, so turns stored before statuses existed, and
+	// callers that never set one, read as completed.
+	TurnCompleted TurnStatus = "completed"
+	// TurnInterrupted is a turn that stopped before it finished: the user
+	// stopped it, the connection dropped, or it ran out of time.
+	// AssistantText holds whatever partial answer was produced.
+	TurnInterrupted TurnStatus = "interrupted"
+	// TurnFailed is a turn that ended in an error, including one that
+	// finished without producing any answer. AssistantText holds whatever
+	// partial answer was produced, often nothing.
+	TurnFailed TurnStatus = "failed"
+)
+
+// ErrInvalidTurnStatus is returned by [Store.Append] for a [Turn.Status]
+// that is not one of the TurnStatus constants. Nothing is stored.
+var ErrInvalidTurnStatus = errors.New("invalid turn status")
+
+// Turn is one exchange: what the user said, what the assistant answered (all
+// of it, or as much as it got to), and how the turn ended.
 type Turn struct {
 	UserText      string
 	AssistantText string
+	// Status is how the turn ended. Empty means [TurnCompleted].
+	Status TurnStatus
+}
+
+// Replayable reports whether t belongs in the model's replay window: only a
+// completed turn does. An interrupted or failed turn is a half-exchange, and
+// replaying it into later prompts would make later answers worse.
+func (t Turn) Replayable() bool { return t.Status == "" || t.Status == TurnCompleted }
+
+// normalizeTurn fills in the default status, rejects an unknown one, and
+// truncates the texts to MaxStoredContentLen. Both stores run every turn
+// through it before storing, so they agree on what is accepted.
+func normalizeTurn(turn Turn) (Turn, error) {
+	switch turn.Status {
+	case "":
+		turn.Status = TurnCompleted
+	case TurnCompleted, TurnInterrupted, TurnFailed:
+	default:
+		return Turn{}, fmt.Errorf("history: turn status %q: %w", turn.Status, ErrInvalidTurnStatus)
+	}
+	return clampTurn(turn), nil
 }
 
 // Window is one read of a conversation's replay window: Turns oldest first
@@ -76,9 +124,10 @@ type Turn struct {
 // Turns[i], and Head, the position of the newest of them. Positions are
 // 1-based turn numbers that only grow as turns are appended, so a turn
 // appended after the read sits past Head. They are not always contiguous: a
-// store may leave a turn out of the window (the Postgres store skips one with
-// no text), so a caller naming turns by position uses Positions, not
-// arithmetic from Head. Head is 0 when the window is empty.
+// store leaves out every turn that is not [Turn.Replayable] (and the Postgres
+// store also skips one with no text), so a caller naming turns by position
+// uses Positions, not arithmetic from Head. Head is 0 when the window is
+// empty.
 //
 // Compactions is how many times the conversation had been compacted when the
 // window was read. Compaction renumbers positions, so [Store.Compact] takes it
@@ -210,19 +259,24 @@ func clampTurn(turn Turn) Turn {
 // Store persists and recalls a conversation's turns. Implementations must be
 // safe for concurrent use.
 type Store interface {
-	// Turns returns the conversation's turns, oldest first. A conversation
-	// that has never been seen yields nil, nil.
+	// Turns returns the conversation's replayable turns (see
+	// [Turn.Replayable]), oldest first: what the model is shown, not what the
+	// user sees ([Reader.Messages] is that). A conversation that has never
+	// been seen yields nil, nil.
 	Turns(ctx context.Context, projectName, contextID string) ([]Turn, error)
 	// Window is Turns plus the stored position of the newest turn returned,
 	// which is what a later Compact needs to name the turns it replaces.
 	Window(ctx context.Context, projectName, contextID string) (Window, error)
-	// Append records one completed turn at the end of the conversation.
+	// Append records one turn, whatever its [Turn.Status], at the end of the
+	// conversation. An unknown status is [ErrInvalidTurnStatus].
 	Append(ctx context.Context, projectName, contextID string, turn Turn) error
 	// Compact atomically replaces every stored turn at a position up to and
 	// including through with summary. Turns after through stay, in order,
 	// after the summary — including turns appended since the caller read the
 	// [Window] it computed through from, so a turn recorded while the summary
-	// was being generated is never lost. through is 0 to replace nothing (the
+	// was being generated is never lost. Turns at or before through that the
+	// window left out (interrupted or failed ones) are replaced too. The
+	// summary is stored as completed whatever its Status says. through is 0 to replace nothing (the
 	// summary is prepended), and past the conversation's newest position it
 	// is [ErrCompactRange] with nothing changed. compactions is the
 	// [Window.Compactions] of that same read: if the conversation has been
@@ -347,21 +401,34 @@ func (s *MemoryStore) Window(_ context.Context, projectName, contextID string) (
 		return Window{}, nil
 	}
 	m := s.meta[key]
-	out := make([]Turn, len(stored))
-	copy(out, stored)
-	positions := make([]int64, len(stored))
-	for i := range positions {
-		positions[i] = m.head - int64(len(stored)) + 1 + int64(i)
+	first := m.head - int64(len(stored)) + 1
+	var (
+		out       []Turn
+		positions []int64
+	)
+	for i, t := range stored {
+		if !t.Replayable() {
+			continue
+		}
+		out = append(out, t)
+		positions = append(positions, first+int64(i))
 	}
-	return Window{Turns: out, Positions: positions, Head: m.head, Compactions: m.compactions}, nil
+	if len(out) == 0 {
+		return Window{Compactions: m.compactions}, nil
+	}
+	return Window{Turns: out, Positions: positions, Head: positions[len(positions)-1], Compactions: m.compactions}, nil
 }
 
 // Append implements [Store]. Over-long turn text is truncated to
 // MaxStoredContentLen, and a conversation retains at most
 // MaxTurnsPerConversation turns (oldest dropped) so a long-lived process cannot
-// grow without bound. A new turn unarchives the conversation (see [Archiver]).
+// grow without bound. A new turn unarchives the conversation (see [Archiver]),
+// whatever its status.
 func (s *MemoryStore) Append(_ context.Context, projectName, contextID string, turn Turn) error {
-	turn = clampTurn(turn)
+	turn, err := normalizeTurn(turn)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := storeKey{project: projectName, context: contextID}
@@ -395,6 +462,7 @@ func (s *MemoryStore) Append(_ context.Context, projectName, contextID string, t
 // sweep the user never asked for must not undo an archive they did.
 func (s *MemoryStore) Compact(_ context.Context, projectName, contextID string, summary Turn, through, compactions int64) error {
 	summary = clampTurn(summary)
+	summary.Status = TurnCompleted
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -534,8 +602,9 @@ func (s *MemoryStore) GetConversation(_ context.Context, projectName, contextID 
 	}, nil
 }
 
-// Messages implements [Reader]. Each ordinary stored turn expands to a user
-// message and an assistant message; a summary turn (see [IsSummaryTurn])
+// Messages implements [Reader]. Each ordinary stored turn, whatever its
+// status, expands to a user message and an assistant message carrying that
+// status; a summary turn (see [IsSummaryTurn])
 // renders as a single message with Role "summary" instead — its UserText is
 // the internal compaction marker, not something a human said, so pairing it
 // with a synthetic user row would misrepresent it as part of the transcript.
@@ -561,13 +630,17 @@ func (s *MemoryStore) Messages(_ context.Context, projectName, contextID string)
 	for _, t := range turns {
 		if IsSummaryTurn(t) {
 			seq++
-			out = append(out, Message{Seq: seq, Role: "summary", Content: t.AssistantText, CreatedAt: ts})
+			out = append(out, Message{Seq: seq, Role: "summary", Content: t.AssistantText, Status: TurnCompleted, CreatedAt: ts})
 			continue
 		}
+		status := t.Status
+		if status == "" {
+			status = TurnCompleted
+		}
 		seq++
-		out = append(out, Message{Seq: seq, Role: "user", Content: t.UserText, CreatedAt: ts})
+		out = append(out, Message{Seq: seq, Role: "user", Content: t.UserText, Status: status, CreatedAt: ts})
 		seq++
-		out = append(out, Message{Seq: seq, Role: "assistant", Content: t.AssistantText, CreatedAt: ts})
+		out = append(out, Message{Seq: seq, Role: "assistant", Content: t.AssistantText, Status: status, CreatedAt: ts})
 	}
 	return out, nil
 }
