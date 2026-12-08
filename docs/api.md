@@ -174,7 +174,9 @@ Behaviour:
   where an apiserver is not a chat transport. They use `KUBECONFIG`
   (or `--kubeconfig`), **not** `PATCH_URL`/`PATCH_TOKEN`. Pick a
   context-id here, then resume it with `patch chat --context-id <id>`.
-  `--json` emits the raw apiserver objects.
+  `list` and the resume picker read every page of the listing, 500 rows a
+  request, so a project with more than 100 conversations lists them all.
+  `--json` emits the apiserver objects as one `ConversationList`.
 - **`patch conversations rename <context-id> "<name>" --project <p>`** — gives
   a conversation a name of your own (at most 80 characters), shown in place of
   the derived title wherever conversations are listed. It is a write, so it
