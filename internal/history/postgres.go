@@ -134,6 +134,44 @@ type ListOptions struct {
 	// every consumer is a list a person scans, and an archive that still
 	// shows up in the everyday list has not hidden anything.
 	Archived bool
+	// After, when set, starts the listing strictly after this position in
+	// the listing's order: keyset paging. The caller passes the last row of
+	// the previous page. A row that gains activity between pages moves ahead
+	// of the cursor, so it is not listed twice, and a deleted cursor row does
+	// not matter because nothing is looked up by it.
+	After *ListCursor
+}
+
+// ListCursor is a position in a conversation listing, whose order is newest
+// LastActiveAt first with ties broken by ContextID, descending. ContextID is
+// unique within a project, so the order is total and a cursor names exactly
+// one place in it.
+type ListCursor struct {
+	LastActiveAt time.Time
+	ContextID    string
+}
+
+// CursorOf returns the cursor just after c in a listing.
+func CursorOf(c Conversation) ListCursor {
+	return ListCursor{LastActiveAt: c.LastActiveAt, ContextID: c.ContextID}
+}
+
+// excludes reports whether c sorts at or before the cursor position in listing order,
+// that is, whether a page starting after the cursor excludes it.
+func (cur ListCursor) excludes(c Conversation) bool {
+	if !c.LastActiveAt.Equal(cur.LastActiveAt) {
+		return c.LastActiveAt.After(cur.LastActiveAt)
+	}
+	return c.ContextID >= cur.ContextID
+}
+
+// listsBefore is the listing order: newest activity first, then ContextID
+// descending, so equal timestamps still page deterministically.
+func listsBefore(a, b Conversation) bool {
+	if !a.LastActiveAt.Equal(b.LastActiveAt) {
+		return a.LastActiveAt.After(b.LastActiveAt)
+	}
+	return a.ContextID > b.ContextID
 }
 
 // Lister lists a project's conversations. It is a separate interface from
@@ -628,7 +666,8 @@ func (s *PostgresStore) Delete(ctx context.Context, projectName, contextID strin
 }
 
 // ListConversations implements [Lister]: the project's conversations on the
-// archived side opts selects, newest activity first. A limit <= 0 uses 100.
+// archived side opts selects, newest activity first, starting after opts.After
+// when set. A limit <= 0 uses 100.
 func (s *PostgresStore) ListConversations(ctx context.Context, projectName string, opts ListOptions) ([]Conversation, error) {
 	ctx, cancel := context.WithTimeout(ctx, dbOpTimeout)
 	defer cancel()
@@ -643,12 +682,22 @@ func (s *PostgresStore) ListConversations(ctx context.Context, projectName strin
 	if opts.Archived {
 		archivedFilter = `c.archived_at IS NOT NULL`
 	}
+	args := []any{projectName, limit}
+	// The cursor predicate is spelled with a plain range on last_active_at
+	// (<= $3) in front of the tie-break, rather than as the row comparison
+	// (last_active_at, context_id) < ($3, $4), so the planner can start the
+	// index scan at the cursor instead of filtering from the newest row.
+	afterFilter := ``
+	if opts.After != nil {
+		afterFilter = ` AND c.last_active_at <= $3 AND (c.last_active_at < $3 OR c.context_id < $4)`
+		args = append(args, opts.After.LastActiveAt, opts.After.ContextID)
+	}
 	rows, err := s.pool.Query(ctx,
 		`SELECT c.project_name, c.context_id, c.created_at, c.last_active_at, c.turn_count,
 		        `+firstUserMessageSQL+`, COALESCE(c.name, ''), c.archived_at
-		 FROM conversations c WHERE c.project_name = $1 AND `+archivedFilter+`
-		 ORDER BY c.last_active_at DESC LIMIT $2`,
-		projectName, limit)
+		 FROM conversations c WHERE c.project_name = $1 AND `+archivedFilter+afterFilter+`
+		 ORDER BY c.last_active_at DESC, c.context_id DESC LIMIT $2`,
+		args...)
 	if err != nil {
 		return nil, fmt.Errorf("conversation store: list conversations: %w", err)
 	}

@@ -37,6 +37,28 @@ Resources are read-oriented by design. Conversations are produced by having a
 conversation, not by creating an object, so the API exposes what exists rather
 than accepting writes that would bypass the turn path.
 
+## Listing conversations
+
+A conversation list is newest activity first, with ties broken by name,
+descending. It pages with the standard Kubernetes `limit` and `continue`
+list options, so `kubectl get conversations` reads every page on its own:
+
+- A page holds at most `limit` rows, or 100 when `limit` is unset. There is
+  no upper bound on `limit`.
+- `metadata.continue` is set when at least one more row follows the page,
+  and empty on the last page. Pass it back as `continue`, with the same
+  `fieldSelector`, to get the next page.
+- The token is opaque. It records the position of the page's last row, so it
+  never expires and survives rows being deleted. No row is listed twice. A
+  conversation that gains activity while a client is paging moves to the top,
+  ahead of the position, so that walk does not list it again; a fresh list
+  does.
+- A token is tied to the `spec.archived` side it was issued for. Using it
+  with the other side, or sending a malformed token, is a 400.
+
+A client that never sends `limit` or `continue` gets the same newest 100
+rows it got before paging existed (milo-os/assistant#100).
+
 ## Identity
 
 The apiserver has its own service account and RBAC, separate from the

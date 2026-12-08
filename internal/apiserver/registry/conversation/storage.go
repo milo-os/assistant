@@ -120,8 +120,13 @@ func (r *ConversationREST) Get(ctx context.Context, name string, _ *metav1.GetOp
 // List returns the caller's project's conversations, newest activity first.
 // By default only conversations that are not archived are listed; the field
 // selector spec.archived=true lists the archive instead (spec.archived=false
-// is the default spelled out). Limit is honored; label selectors and every
-// other field selector are not supported.
+// is the default spelled out). Label selectors and every other field selector
+// are not supported.
+//
+// The listing pages with the standard limit and continue options. A page
+// holds at most limit rows, 100 when limit is unset, and metadata.continue is
+// set exactly when more rows follow it (see continueToken). A client that
+// ignores continue gets the same first 100 rows it always did.
 //
 // A namespace that is not the caller's project lists empty rather than
 // Forbidden, unlike every per-object verb. Kubernetes' namespace controller,
@@ -142,20 +147,34 @@ func (r *ConversationREST) List(ctx context.Context, options *metainternalversio
 		return &assistant.ConversationList{Items: []assistant.Conversation{}}, nil
 	}
 	project := sc.Namespace
+	limit := defaultListLimit
 	opts := history.ListOptions{}
 	if options != nil {
 		if options.Limit > 0 {
-			opts.Limit = int(options.Limit)
+			limit = int(options.Limit)
 		}
 		if opts.Archived, err = archivedSelector(options.FieldSelector); err != nil {
 			return nil, err
 		}
+		if options.Continue != "" {
+			if opts.After, err = decodeContinue(options.Continue, opts.Archived); err != nil {
+				return nil, err
+			}
+		}
 	}
+	// One row past the page says whether another page follows, so a
+	// continue token is never handed out for a page that would be empty.
+	opts.Limit = limit + 1
 	convs, err := r.store.ListConversations(ctx, project, opts)
 	if err != nil {
 		return nil, apierrors.NewInternalError(err)
 	}
-	list := &assistant.ConversationList{Items: make([]assistant.Conversation, 0, len(convs))}
+	list := &assistant.ConversationList{}
+	if len(convs) > limit {
+		convs = convs[:limit]
+		list.Continue = encodeContinue(convs[limit-1], opts.Archived)
+	}
+	list.Items = make([]assistant.Conversation, 0, len(convs))
 	for _, c := range convs {
 		list.Items = append(list.Items, *newConversation(c))
 	}

@@ -427,8 +427,9 @@ func TestConversationListHonorsLimitWithSelector(t *testing.T) {
 	reader := archiveFixture()
 	r := NewConversationREST(reader)
 	listNames(t, r, &metainternalversion.ListOptions{Limit: 7, FieldSelector: fields.ParseSelectorOrDie("spec.archived=true")})
-	if reader.lastList.Limit != 7 || !reader.lastList.Archived {
-		t.Fatalf("store asked for %+v, want limit 7 on the archived side", reader.lastList)
+	// One row past the page, so List knows whether to hand out a continue.
+	if reader.lastList.Limit != 8 || !reader.lastList.Archived {
+		t.Fatalf("store asked for %+v, want limit 7+1 on the archived side", reader.lastList)
 	}
 }
 
