@@ -1,7 +1,7 @@
 import { federation } from '@module-federation/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig, loadEnv } from 'vite';
-import { devProxy } from './dev-proxy';
+import { credentialGuardPlugin, devServerOptions } from './dev-proxy';
 
 // Assistant ("Patch") Portal Plugin — a Module Federation remote loaded by
 // the cloud-portal host at runtime. Structural template: compute's
@@ -21,21 +21,28 @@ import { devProxy } from './dev-proxy';
 // browser never contacts this origin directly. MF's automatic publicPath makes
 // federated chunks resolve relative to remoteEntry.js, which is what lets them
 // load correctly through that same-origin proxy prefix.
+const DEV_PORT = 7779;
+
+// ASSISTANT_* variables come from the process environment or a git-ignored
+// .env.local.
+const assistantEnv = (mode: string) => loadEnv(mode, process.cwd(), 'ASSISTANT_');
+
 export default defineConfig(({ mode }) => ({
-  server: {
-    port: 7779,
-    strictPort: true,
-    // Allow cross-origin fetches of the manifest/remote during Tier 0/standalone.
-    cors: true,
-    // Standalone preview only: stands in for the portal's same-origin chat
-    // and apiserver routes. See dev-proxy.ts. ASSISTANT_* variables come from
-    // the process environment or a git-ignored .env.local.
-    proxy: devProxy(loadEnv(mode, process.cwd(), 'ASSISTANT_')),
-  },
+  // Standalone preview only: devServerOptions stands in for the portal's
+  // same-origin chat and apiserver routes, adding a dev token, and turns
+  // Vite's own CORS off so credentialGuardPlugin can keep those routes closed
+  // to other origins. Cross-origin fetches of the manifest/remote during
+  // Tier 0/standalone are still allowed; the plugin supplies that CORS
+  // instead. See dev-proxy.ts.
+  server: devServerOptions(DEV_PORT, assistantEnv(mode)),
   preview: {
     port: 7779,
     strictPort: true,
     cors: true,
+    // preview.proxy defaults to server.proxy, which would put the dev token
+    // behind `vite preview` with nothing guarding it. A built bundle has no
+    // need for it.
+    proxy: {},
   },
   build: {
     target: 'esnext',
@@ -43,6 +50,7 @@ export default defineConfig(({ mode }) => ({
     minify: false,
   },
   plugins: [
+    credentialGuardPlugin(DEV_PORT, assistantEnv(mode)),
     react(),
     federation({
       // MUST equal the manifest `name` — the host keys the remote by this id.
