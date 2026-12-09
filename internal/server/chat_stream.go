@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 
+	a2astore "github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+
 	assistanta2a "github.com/milo-os/assistant/internal/a2a"
 	"github.com/milo-os/assistant/internal/auth"
 	"github.com/milo-os/assistant/internal/sse"
@@ -34,7 +36,7 @@ var chatStreamKeepAlive = sse.KeepAliveInterval
 // chatStreamHandler serves POST /chat/conversations/{contextId}/sendmessage: a
 // second, REST-shaped front door onto the exact same [assistanta2a.AgentRunner]
 // POST /a2a drives, for callers that want the assistant's flat SSE event
-// vocabulary (text_delta/tool_start/tool_finish/done) instead of A2A's
+// vocabulary (turn/text_delta/tool_start/tool_finish/done) instead of A2A's
 // JSON-RPC-over-SSE framing.
 //
 // It exists so that vocabulary — and the JSON-RPC/task-event translation that
@@ -48,10 +50,13 @@ var chatStreamKeepAlive = sse.KeepAliveInterval
 //
 // Auth is the same bearer-token authn + project authz every other endpoint
 // here applies (see compact.go, rename.go) — this is a sibling of those, not a
-// separate scheme. Unlike POST /a2a it carries no task/message-id lifecycle:
-// each call is one turn, run and returned; there is nothing to GetTask or
-// CancelTask afterward.
-func chatStreamHandler(runner assistanta2a.AgentRunner, authenticator auth.Authenticator, authorizer auth.Authorizer, logger *slog.Logger) http.HandlerFunc {
+// separate scheme.
+//
+// The turn outlives this request (see chat_turns.go). The stream's first frame
+// is {"type":"turn","taskId":...,"contextId":...}; a client that loses the
+// stream reconnects with GET .../turns/{taskId} and stops the turn with POST
+// .../turns/{taskId}/cancel. Closing the stream does not stop the turn.
+func chatStreamHandler(runner assistanta2a.AgentRunner, turns *ChatTurns, store a2astore.Store, authenticator auth.Authenticator, authorizer auth.Authorizer, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 
@@ -113,88 +118,65 @@ func chatStreamHandler(runner assistanta2a.AgentRunner, authenticator auth.Authe
 		// internal/capability can forward it to a capability provider (e.g.
 		// compute's MCP tool). Without it, the executor sees no identity to
 		// forward at all, indistinguishable from Milo's impersonation-header
-		// path this endpoint exists to avoid.
+		// path this endpoint exists to avoid. The detached turn keeps it: it
+		// drops the request's cancellation, not its values.
 		ctx = auth.ContextWithBearerToken(ctx, auth.ExtractBearerToken(r.Header.Get("Authorization")))
 
-		flusher, ok := w.(http.Flusher)
+		out, ok := startSSE(w)
 		if !ok {
-			// Can't stream on this ResponseWriter (only in tests with an
-			// exotic recorder — every real transport supports it).
-			writeAuthError(w, http.StatusInternalServerError, "Streaming not supported")
 			return
 		}
 
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.WriteHeader(http.StatusOK)
-		flusher.Flush()
+		turn := turns.start(ctx, chatTurnStart{
+			runner: runner,
+			store:  store,
+			logger: logger,
+			req: assistanta2a.RunRequest{
+				UserText:     body.Text,
+				ApprovalText: body.Text,
+				ProjectName:  projectName,
+				ContextID:    contextID,
+				TaskID:       newRequestID(),
+				Mentions:     body.Mentions,
+				Surface:      surface,
+				ApprovePlan:  body.ApprovePlan,
+			},
+		})
 
 		// Heartbeat through the silent stretches of a turn (model thinking,
 		// slow tool calls) so an idle-closing proxy in front of us — the
 		// portal's, today — doesn't cut the stream. See package sse.
-		sink := &chatStreamSink{out: sse.NewWriter(w, flusher)}
-		stopKeepAlive := sink.out.KeepAlive(chatStreamKeepAlive)
-		result := runner.Run(ctx, assistanta2a.RunRequest{
-			UserText:     body.Text,
-			ApprovalText: body.Text,
-			ProjectName:  projectName,
-			ContextID:    contextID,
-			TaskID:       newRequestID(),
-			Mentions:     body.Mentions,
-			Surface:      surface,
-			ApprovePlan:  body.ApprovePlan,
-		}, sink)
-		stopKeepAlive()
-		if sink.aborted {
-			return
-		}
-
-		switch result.State {
-		case assistanta2a.RunCanceled:
-			sink.writeDone("canceled", "", "")
-		case assistanta2a.RunFailed:
-			msg := result.Error
-			if msg == "" {
-				msg = "Agent run failed"
-			}
-			logger.Error("http.chatstream.failed", "contextId", contextID, "projectName", projectName, "error", msg)
-			sink.writeDone("failed", "", msg)
-		default: // RunCompleted
-			sink.writeDone("completed", result.Text, "")
-		}
+		stopKeepAlive := out.KeepAlive(chatStreamKeepAlive)
+		defer stopKeepAlive()
+		streamTurn(ctx, out, turn, 0)
 	}
 }
 
-// chatStreamSink implements [assistanta2a.RunSink], writing each callback
-// straight out as an SSE frame in the flat vocabulary
-// ui/consumer/src/lib/sse.ts parses in the assistant repo (cloud-portal side),
-// instead of accumulating an A2A artifact/status-update sequence for something
-// downstream to translate later.
+// chatStreamSink implements [assistanta2a.RunSink], appending each callback
+// to the turn as a frame in the flat vocabulary chat-kit parses, instead of
+// accumulating an A2A artifact/status-update sequence for something
+// downstream to translate later. Whoever is watching the turn, the request
+// that started it or a reconnect, streams the frames from there.
 type chatStreamSink struct {
-	out *sse.Writer
-	// aborted is set once a write fails (the client went away). Once set,
-	// every later callback and the terminal frame in chatStreamHandler are
-	// skipped — there is no one left to write to.
-	aborted bool
+	turn *chatTurn
 }
 
 func (s *chatStreamSink) OnTextDelta(text string) {
-	if s.aborted || text == "" {
+	if text == "" {
 		return
 	}
 	s.write(map[string]any{"type": "text_delta", "text": text})
 }
 
 func (s *chatStreamSink) OnToolStart(act assistanta2a.ToolActivity) {
-	if s.aborted || act.Name == "" {
+	if act.Name == "" {
 		return
 	}
 	s.write(map[string]any{"type": "tool_start", "id": act.ID, "name": act.Name, "summary": act.Summary})
 }
 
 func (s *chatStreamSink) OnToolFinish(act assistanta2a.ToolActivity) {
-	if s.aborted || act.Name == "" {
+	if act.Name == "" {
 		return
 	}
 	s.write(map[string]any{
@@ -204,23 +186,14 @@ func (s *chatStreamSink) OnToolFinish(act assistanta2a.ToolActivity) {
 }
 
 func (s *chatStreamSink) OnChoices(c assistanta2a.Choices) {
-	if s.aborted {
-		return
-	}
 	s.write(map[string]any{"type": "options", "id": c.ID, "question": c.Question, "options": choiceOptionsJSON(c.Options)})
 }
 
 func (s *chatStreamSink) OnPlan(p assistanta2a.Plan) {
-	if s.aborted {
-		return
-	}
 	s.write(planFrame(p))
 }
 
 func (s *chatStreamSink) OnPlanResult(r assistanta2a.PlanResult) {
-	if s.aborted {
-		return
-	}
 	s.write(planResultFrame(r))
 }
 
@@ -280,31 +253,6 @@ func choiceOptionsJSON(opts []assistanta2a.ChoiceOption) []map[string]string {
 	return out
 }
 
-// writeDone emits the terminal frame. text is the final answer (completed
-// only); errMsg is the failure reason (failed only) — mirroring
-// assistant-chat.ts's `done` frame shape exactly, so the portal's proxy needs
-// no translation on this frame either.
-func (s *chatStreamSink) writeDone(state, text, errMsg string) {
-	if s.aborted {
-		return
-	}
-	frame := map[string]any{"type": "done", "state": state}
-	if text != "" {
-		frame["text"] = text
-	}
-	if errMsg != "" {
-		frame["error"] = errMsg
-	}
-	s.write(frame)
-}
-
 func (s *chatStreamSink) write(frame map[string]any) {
-	encoded, err := json.Marshal(frame)
-	if err != nil {
-		s.aborted = true
-		return
-	}
-	if err := s.out.Data(encoded); err != nil {
-		s.aborted = true
-	}
+	s.turn.append(encodeFrame(frame), false)
 }

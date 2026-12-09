@@ -134,6 +134,8 @@ func run() error {
 	if durableTasks != nil {
 		deps.TaskStore = durableTasks
 	}
+	chatTurns := server.NewChatTurns()
+	deps.ChatTurns = chatTurns
 	app := server.New(deps)
 
 	addr := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
@@ -184,6 +186,11 @@ func run() error {
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			return fmt.Errorf("graceful shutdown failed: %w", err)
 		}
+		// Portal chat turns run detached from their requests, so the drain
+		// above does not wait for them. Give them the rest of the grace
+		// period; past it they are canceled and record their end as
+		// interrupted.
+		chatTurns.Drain(shutdownCtx)
 		log.Info("server.shutdown.done")
 		return nil
 	}

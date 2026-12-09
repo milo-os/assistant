@@ -63,6 +63,9 @@ type chatFrame struct {
 	Summary   string `json:"summary"`
 	OK        bool   `json:"ok"`
 	ElapsedMs int64  `json:"elapsedMs"`
+	TaskID    string `json:"taskId"`
+	ContextID string `json:"contextId"`
+	Reason    string `json:"reason"`
 }
 
 // readChatFrames decodes every `data: {...}` line off an SSE response body.
@@ -173,8 +176,12 @@ func TestChatStream_Success(t *testing.T) {
 		t.Fatal("no frames decoded")
 	}
 
+	// The turn frame comes first, naming the task a client reconnects to.
+	if f := frames[0]; f.Type != "turn" || f.TaskID == "" || f.ContextID != "c1" {
+		t.Fatalf("first frame = %+v, want the turn frame for c1", f)
+	}
 	var text strings.Builder
-	for _, f := range frames[:len(frames)-1] {
+	for _, f := range frames[1 : len(frames)-1] {
 		if f.Type != "text_delta" {
 			t.Fatalf("frame = %+v, want text_delta before the terminal frame", f)
 		}
@@ -484,6 +491,10 @@ func TestChatStream_ChoicePlanAndResultFrames(t *testing.T) {
 			frames = append(frames, payload)
 		}
 	}
+	if len(frames) == 0 || !strings.HasPrefix(frames[0], `{"contextId":"c1","taskId":`) {
+		t.Fatalf("first frame = %v, want the turn frame", frames)
+	}
+	frames = frames[1:]
 	want := []string{
 		`{"id":"q1","options":[{"icon":"globe","id":"1","label":"A"},{"id":"2","label":"B"}],"question":"Which?","type":"options"}`,
 		`{"expiresAt":"2026-10-23T12:15:00Z","id":"plan-1","resources":[{"action":"create","kind":"Workload","manifest":"kind: Workload\n","name":"api","summary":"Runs it"}],"token":"tok-1","type":"plan"}`,
