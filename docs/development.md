@@ -40,6 +40,60 @@ the catalog side from milo-os/service-catalog). The managed Envoy
 Service name is pinned (`patch-ai-gateway`), so every URL in the config
 tree is static — no discovery or templating anywhere.
 
+## Portal plugin preview
+
+The portal plugin (`ui/consumer`) has a standalone preview, so you can
+work on the chat dock without running cloud-portal. With the dev
+environment up, one command starts it:
+
+```bash
+task dev:ui                    # http://localhost:7779, project demo-project
+task dev:ui PROJECT=other      # another project
+```
+
+The preview can list, read, archive, delete and send, as the patch-dev
+identity that `task dev:chat` uses.
+
+Inside the portal, the plugin reaches both of its backends on the
+portal's own origin, and the portal adds the user's token. The preview
+has no portal, so the Vite dev server stands in for it (see
+`ui/consumer/dev-proxy.ts`):
+
+| Browser requests | Vite forwards to | Default |
+|---|---|---|
+| `/apis/assistant.miloapis.com/...` (list, transcript, archive, delete) | `ASSISTANT_APISERVER_URL` | the kind kube-apiserver from the dev kubeconfig, which aggregates the assistant apiserver |
+| `/api/assistant-chat/conversations/{id}/sendmessage` | `ASSISTANT_CHAT_URL` + `/chat/conversations/{id}/sendmessage` | `http://localhost:1986`, port-forwarded to `svc/assistant` if nothing answers there |
+
+Both requests carry `Authorization: Bearer $ASSISTANT_DEV_TOKEN`. `task
+dev:ui` mints an 8-hour patch-dev token unless `ASSISTANT_DEV_TOKEN` or
+`PATCH_TOKEN` is set.
+
+To point the preview at another backend, set the variables yourself, in
+the environment or in a git-ignored `ui/consumer/.env.local`:
+
+- `ASSISTANT_CHAT_URL`: the A2A server's base URL.
+- `ASSISTANT_APISERVER_URL`: any URL that serves
+  `/apis/assistant.miloapis.com` beneath it. A path in the URL is kept
+  as a prefix, so a Milo project control-plane URL works as well as a
+  kube-apiserver.
+- `ASSISTANT_DEV_TOKEN`: a bearer token both backends accept.
+- `ASSISTANT_APISERVER_INSECURE=1`: skip TLS verification for the
+  apiserver. `task dev:ui` sets this only for the kind default, whose CA
+  is self-signed.
+- `ASSISTANT_TRUSTED_ORIGINS`: extra browser origins, comma-separated,
+  allowed to use the proxied routes, such as a LAN address you open the
+  preview on.
+
+Because the proxy adds a real token, only the preview's own pages may
+use it. A browser request to a proxied route from any other origin,
+including another `localhost` port, gets a 403 before it is forwarded.
+The other routes keep open CORS, so the portal can still load the
+plugin's assets from this server. `npm run preview` serves the built
+bundle with no proxy at all.
+
+Running `npm run dev` in `ui/consumer` without these variables still
+proxies sends to `localhost:1986`, but reads are not proxied and fail.
+
 ## Testing
 
 ```bash

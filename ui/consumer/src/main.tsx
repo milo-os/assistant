@@ -14,17 +14,19 @@ import { MemoryRouter } from 'react-router';
 // `fetch` against a directly reachable apiserver instead of the portal's
 // Milo proxy.
 //
-// `apiBase` points at a locally port-forwarded/dev `cmd/assistant-apiserver`.
-// The assistant repo's dev loop doesn't yet document a conventional apiserver
-// port (only the standalone A2A server's `task dev:forward` → localhost:1986
-// is documented in the README as of this writing) — override with
-// `VITE_ASSISTANT_APISERVER_URL` once one is settled, or run
-// `kubectl port-forward svc/assistant-apiserver <port>:443` yourself.
-const apiBase =
-  (import.meta.env as unknown as Record<string, string | undefined>)
-    .VITE_ASSISTANT_APISERVER_URL ?? 'http://localhost:8443';
+// Reads default to this page's own origin, where the Vite dev server proxies
+// /apis/assistant.miloapis.com to ASSISTANT_APISERVER_URL and the chat send
+// route to the A2A server (see dev-proxy.ts). That mirrors the portal, where
+// both are same-origin too. `task dev:ui` sets the proxy up against the kind
+// dev cluster. VITE_ASSISTANT_APISERVER_URL still points reads straight at
+// another origin, which then has to allow CORS and authenticate the browser.
+const viteEnv = import.meta.env as unknown as Record<string, string | undefined>;
+const apiBase = viteEnv.VITE_ASSISTANT_APISERVER_URL ?? '';
 
-const DEMO_PROJECT = { name: 'demo-project', displayName: 'Demo Project' };
+// The conversations namespace. The dev cluster's caller is authorized for
+// demo-project; `task dev:ui PROJECT=<name>` passes another one through.
+const projectName = viteEnv.VITE_ASSISTANT_PROJECT || 'demo-project';
+const DEMO_PROJECT = { name: projectName, displayName: projectName };
 
 function useStandalonePluginFetch() {
   return useCallback(
@@ -67,11 +69,11 @@ createRoot(document.getElementById('root')!).render(
             Standalone preview — the portal loads this plugin via
             <code> /plugin-manifest.json</code> and <code>/remoteEntry.js</code>, wrapping{' '}
             <code>ChatDock</code> in its own <code>PortalPluginHostProvider</code>, not this page.
-            This harness points at <code>{apiBase}</code> — run a local{' '}
-            <code>cmd/assistant-apiserver</code> there to see live data; otherwise turns will fail,
-            which is expected.
+            Run <code>task dev:ui</code> from the repo root to point this harness at the dev
+            cluster; without its proxy, loading and sending fail. Project:{' '}
+            <code>{projectName}</code>.
           </p>
-          <MemoryRouter initialEntries={['/project/demo-project']}>
+          <MemoryRouter initialEntries={[`/project/${projectName}`]}>
             <ChatDock />
           </MemoryRouter>
         </div>
