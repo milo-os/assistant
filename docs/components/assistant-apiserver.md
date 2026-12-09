@@ -43,8 +43,10 @@ A conversation list is newest activity first, with ties broken by name,
 descending. It pages with the standard Kubernetes `limit` and `continue`
 list options, so `kubectl get conversations` reads every page on its own:
 
-- A page holds at most `limit` rows, or 100 when `limit` is unset. There is
-  no upper bound on `limit`.
+- A page holds at most `limit` rows, or 100 when `limit` is unset. A page
+  never holds more than 1000: a larger `limit` is served 1000 rows at a
+  time, each page with a `continue` token, so a client must page on
+  `continue` rather than stop at a page shorter than it asked for.
 - `metadata.continue` is set when at least one more row follows the page,
   and empty on the last page. Pass it back as `continue`, with the same
   `fieldSelector`, to get the next page.

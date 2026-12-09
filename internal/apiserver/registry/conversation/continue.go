@@ -15,6 +15,14 @@ import (
 // a client that never sends limit or continue sees the same first page.
 const defaultListLimit = 100
 
+// maxListLimit caps how many rows one page holds, whatever limit asks for.
+// A larger limit is served in pages of this size, each with a continue
+// token, which the Kubernetes list contract allows: limit is a ceiling, and
+// continue, not a short page, is what says more rows follow. The cap bounds
+// what one request reads and holds in memory, and keeps the one-row
+// lookahead List adds from overflowing int on a limit near MaxInt64.
+const maxListLimit = 1000
+
 // continueTokenVersion is the only token shape this server reads. A future
 // shape bumps it, and a token of another version is a BadRequest, as the
 // Kubernetes list contract allows for a continue the server cannot use.

@@ -124,8 +124,9 @@ func (r *ConversationREST) Get(ctx context.Context, name string, _ *metav1.GetOp
 // are not supported.
 //
 // The listing pages with the standard limit and continue options. A page
-// holds at most limit rows, 100 when limit is unset, and metadata.continue is
-// set exactly when more rows follow it (see continueToken). A client that
+// holds at most limit rows, 100 when limit is unset and 1000 at most (see
+// maxListLimit), and metadata.continue is set exactly when more rows follow
+// it (see continueToken). A client that
 // ignores continue gets the same first 100 rows it always did.
 //
 // A namespace that is not the caller's project lists empty rather than
@@ -150,8 +151,10 @@ func (r *ConversationREST) List(ctx context.Context, options *metainternalversio
 	limit := defaultListLimit
 	opts := history.ListOptions{}
 	if options != nil {
+		// Capped while still int64, so neither the conversion nor the
+		// lookahead below can overflow.
 		if options.Limit > 0 {
-			limit = int(options.Limit)
+			limit = int(min(options.Limit, maxListLimit))
 		}
 		if opts.Archived, err = archivedSelector(options.FieldSelector); err != nil {
 			return nil, err

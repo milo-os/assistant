@@ -256,3 +256,24 @@ func TestWireListPagesWithContinue(t *testing.T) {
 		t.Fatalf("garbage continue = %d %v, want 400", code, body)
 	}
 }
+
+// The largest limit a client can send is still a valid one: it is served
+// in capped pages over the wire rather than ending the list early.
+func TestWireListLargeLimit(t *testing.T) {
+	srv, store := newTestAPI(t)
+	for i := 0; i < 1000; i++ {
+		if err := store.Append(context.Background(), "demo", fmt.Sprintf("more-%04d", i), history.Turn{UserText: "u", AssistantText: "a"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const limit = "?limit=9223372036854775807"
+	code, list := do(t, srv, http.MethodGet, conversationsURL+limit, "", "")
+	token, _ := field(list, "metadata", "continue").(string)
+	if code != http.StatusOK || len(names(list)) != 1000 || token == "" {
+		t.Fatalf("first page = %d, %d items, continue %q; want 200, 1000 and a continue", code, len(names(list)), token)
+	}
+	code, list = do(t, srv, http.MethodGet, conversationsURL+limit+"&continue="+url.QueryEscape(token), "", "")
+	if code != http.StatusOK || len(names(list)) != 2 || field(list, "metadata", "continue") != nil {
+		t.Fatalf("second page = %d %v, want the last 2 rows and no continue", code, names(list))
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"math"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -140,5 +141,36 @@ func TestConversationListRejectsUnusableContinue(t *testing.T) {
 		if _, err := r.List(nsCtx("demo"), opts); !apierrors.IsBadRequest(err) {
 			t.Errorf("%s: err = %v, want BadRequest", name, err)
 		}
+	}
+}
+
+// A valid limit can be as large as int64 allows. Adding the one-row
+// lookahead to it used to overflow into a negative store limit, which ended
+// the list early with no continue. Any limit above maxListLimit is served
+// in pages of maxListLimit, each with a continue, until every row is read.
+func TestConversationListLargeLimitPagesEverything(t *testing.T) {
+	const total = maxListLimit + 1
+	for _, limit := range []int64{math.MaxInt64, math.MaxInt64 - 1, math.MaxInt32 + 1, maxListLimit + 1} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			r := NewConversationREST(pagingStore(t, total))
+			first := listPage(t, r, &metainternalversion.ListOptions{Limit: limit})
+			if len(first.Items) != maxListLimit || first.Continue == "" {
+				t.Fatalf("first page = %d items, continue %q; want %d and a continue", len(first.Items), first.Continue, maxListLimit)
+			}
+			rest := listPage(t, r, &metainternalversion.ListOptions{Limit: limit, Continue: first.Continue})
+			if len(rest.Items) != 1 || rest.Items[0].Name != "c000" || rest.Continue != "" {
+				t.Fatalf("second page = %+v, want only c000 and no continue", rest)
+			}
+		})
+	}
+}
+
+// The store is never asked for more than one row past the capped page.
+func TestConversationListCapsTheStoreLimit(t *testing.T) {
+	reader := archiveFixture()
+	r := NewConversationREST(reader)
+	listNames(t, r, &metainternalversion.ListOptions{Limit: math.MaxInt64})
+	if reader.lastList.Limit != maxListLimit+1 {
+		t.Fatalf("store asked for limit %d, want %d", reader.lastList.Limit, maxListLimit+1)
 	}
 }
