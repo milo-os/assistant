@@ -49,6 +49,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/milo-os/assistant/internal/version"
 	assistantv1alpha1 "github.com/milo-os/assistant/pkg/apis/assistant/v1alpha1"
 )
 
@@ -145,6 +146,7 @@ func (r ReadView) send(ctx context.Context, project, method, path, accept, conte
 		return nil, fmt.Errorf("building request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("User-Agent", version.UserAgent(version.CLI))
 	if accept == "" {
 		accept = "application/json"
 	}

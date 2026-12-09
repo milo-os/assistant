@@ -25,6 +25,7 @@ import (
 type recordedPatch struct {
 	path        string
 	contentType string
+	userAgent   string
 	status      capv1alpha1.CapabilityBindingStatus
 	raw         string
 }
@@ -58,6 +59,7 @@ func newStatusPlane(t *testing.T) *statusPlane {
 		p.patches = append(p.patches, recordedPatch{
 			path:        r.URL.EscapedPath(),
 			contentType: r.Header.Get("Content-Type"),
+			userAgent:   r.Header.Get("User-Agent"),
 			status:      body.Status,
 			raw:         raw.String(),
 		})
@@ -178,6 +180,10 @@ func TestStatusWriteTargetsTheStatusSubresource(t *testing.T) {
 	}
 	if got.contentType != "application/merge-patch+json" {
 		t.Fatalf("content type: got %q", got.contentType)
+	}
+	// Activity attributes the write by User-Agent alone.
+	if !strings.HasPrefix(got.userAgent, "datum-assistant-controller/") {
+		t.Fatalf("User-Agent: got %q", got.userAgent)
 	}
 	if got.status.ObservedGeneration != 7 {
 		t.Fatalf("observedGeneration: got %d, want 7", got.status.ObservedGeneration)

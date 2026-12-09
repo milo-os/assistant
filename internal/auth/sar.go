@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/milo-os/assistant/internal/credentialpolicy"
+	"github.com/milo-os/assistant/internal/version"
 )
 
 // Defaults for [SARConfig]. The resourceAttributes triple models the question
@@ -395,6 +396,7 @@ func (r *httpReviewer) Review(ctx context.Context, review *SubjectAccessReview) 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", version.UserAgent(version.Controller))
 	if r.token != "" {
 		req.Header.Set("Authorization", "Bearer "+r.token)
 	}

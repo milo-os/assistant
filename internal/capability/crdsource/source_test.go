@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -54,6 +55,7 @@ type fakeControlPlane struct {
 	*httptest.Server
 	mu     sync.Mutex
 	paths  []string
+	agents []string
 	calls  atomic.Int64
 	handle func(w http.ResponseWriter, r *http.Request)
 }
@@ -64,6 +66,7 @@ func newFakeControlPlane(t *testing.T, handle func(w http.ResponseWriter, r *htt
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.paths = append(f.paths, r.URL.EscapedPath())
+		f.agents = append(f.agents, r.Header.Get("User-Agent"))
 		f.mu.Unlock()
 		f.calls.Add(1)
 		f.handle(w, r)
@@ -79,6 +82,15 @@ func (f *fakeControlPlane) lastPath() string {
 		return ""
 	}
 	return f.paths[len(f.paths)-1]
+}
+
+func (f *fakeControlPlane) lastUserAgent() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.agents) == 0 {
+		return ""
+	}
+	return f.agents[len(f.agents)-1]
 }
 
 // clock is a manually advanced test clock.
@@ -144,6 +156,9 @@ func TestDocumentsAddressesTheProjectControlPlane(t *testing.T) {
 		"/apis/capabilities.assistant.miloapis.com/v1alpha1/capabilitybindings"
 	if got := fake.lastPath(); got != want {
 		t.Fatalf("LIST path = %q, want %q", got, want)
+	}
+	if got := fake.lastUserAgent(); !strings.HasPrefix(got, "datum-assistant-controller/") {
+		t.Fatalf("LIST User-Agent = %q", got)
 	}
 }
 

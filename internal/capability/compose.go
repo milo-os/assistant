@@ -21,6 +21,7 @@ import (
 	"github.com/milo-os/assistant/internal/memory"
 	appmetrics "github.com/milo-os/assistant/internal/metrics"
 	"github.com/milo-os/assistant/internal/projectapi"
+	"github.com/milo-os/assistant/internal/version"
 )
 
 // Tool composition defaults (Tier 2).
@@ -35,7 +36,7 @@ const (
 	// name into the model-facing tool name.
 	ToolNamespaceSeparator = "__"
 	// defaultMCPClientName is announced to MCP servers during initialization.
-	defaultMCPClientName = "datum-assistant-service"
+	defaultMCPClientName = version.Assistant
 	// gapKeyLookupTimeout bounds the per-service capability-key read Compose
 	// does on every turn. The key list only improves de-duplication in a
 	// provider's feed, so a slow store must never hold up the user's answer.
@@ -943,6 +944,8 @@ func defaultConnector(allowInsecure bool) mcpConnector {
 		return mcptool.Connect(ctx, mcptool.Options{
 			Endpoint:                          endpoint,
 			ClientName:                        defaultMCPClientName,
+			ClientVersion:                     version.Version,
+			UserAgent:                         version.UserAgent(version.Assistant),
 			Headers:                           headers,
 			AllowInsecureCredentialForwarding: allowInsecure,
 		})

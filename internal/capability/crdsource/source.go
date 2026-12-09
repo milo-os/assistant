@@ -44,6 +44,7 @@ import (
 	"github.com/milo-os/assistant/internal/auth"
 	"github.com/milo-os/assistant/internal/capability"
 	appmetrics "github.com/milo-os/assistant/internal/metrics"
+	"github.com/milo-os/assistant/internal/version"
 	capv1alpha1 "github.com/milo-os/assistant/pkg/apis/capabilities/v1alpha1"
 )
 
@@ -344,6 +345,7 @@ func (s *Source) fetch(ctx context.Context, projectName string) (docs []capabili
 		return nil, fmt.Errorf("build CapabilityBinding LIST request: %w", reqErr)
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", version.UserAgent(version.Controller))
 	if s.token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.token)
 	}

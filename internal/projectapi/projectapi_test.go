@@ -20,6 +20,7 @@ type recorder struct {
 	escapedPath   string
 	rawQuery      string
 	authorization string
+	userAgent     string
 	body          string
 }
 
@@ -36,6 +37,7 @@ func newServer(t *testing.T, rec *recorder, reply func(path string) (int, string
 		rec.escapedPath = r.URL.EscapedPath()
 		rec.rawQuery = r.URL.RawQuery
 		rec.authorization = r.Header.Get("Authorization")
+		rec.userAgent = r.Header.Get("User-Agent")
 		rec.body = string(body)
 
 		code, payload := reply(r.URL.Path)
@@ -76,6 +78,11 @@ func TestActsAsTheCaller(t *testing.T) {
 	}
 	if got, want := rec.authorization, "Bearer caller-token"; got != want {
 		t.Fatalf("authorization = %q, want %q", got, want)
+	}
+	// The caller's credential, but Patch's name: Activity tells a change Patch
+	// made for someone from one they made themselves by User-Agent alone.
+	if !strings.HasPrefix(rec.userAgent, "datum-assistant/") {
+		t.Fatalf("User-Agent = %q", rec.userAgent)
 	}
 }
 

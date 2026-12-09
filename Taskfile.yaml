@@ -172,6 +172,8 @@ tasks:
     desc: Build the dev images (assistant compiled on the HOST — an in-image
       go build starves on a busy Docker VM; streamco/sink are thin node images)
     vars:
+      VERSION: '{{.VERSION | default "v0.0.0-dev"}}'
+      LDFLAGS: '-s -w -X github.com/milo-os/assistant/internal/version.Version={{.VERSION}}'
       GOARCH:
         sh: |
           case "$(uname -m)" in
@@ -180,8 +182,8 @@ tasks:
           esac
     cmds:
       - mkdir -p deploy/.build
-      - CGO_ENABLED=0 GOOS=linux GOARCH={{.GOARCH}} go build -trimpath -ldflags="-s -w" -o deploy/.build/assistant ./cmd/assistant
-      - CGO_ENABLED=0 GOOS=linux GOARCH={{.GOARCH}} go build -trimpath -ldflags="-s -w" -o deploy/.build/assistant-apiserver ./cmd/assistant-apiserver
+      - CGO_ENABLED=0 GOOS=linux GOARCH={{.GOARCH}} go build -trimpath -ldflags="{{.LDFLAGS}}" -o deploy/.build/assistant ./cmd/assistant
+      - CGO_ENABLED=0 GOOS=linux GOARCH={{.GOARCH}} go build -trimpath -ldflags="{{.LDFLAGS}}" -o deploy/.build/assistant-apiserver ./cmd/assistant-apiserver
       # `--target prebuilt` copies the host-compiled binary above. The
       # Dockerfile's DEFAULT target compiles in-image (that is what CI
       # publishes); its build context is the repo root either way.

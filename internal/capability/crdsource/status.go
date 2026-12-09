@@ -18,6 +18,7 @@ import (
 
 	"github.com/milo-os/assistant/internal/auth"
 	appmetrics "github.com/milo-os/assistant/internal/metrics"
+	"github.com/milo-os/assistant/internal/version"
 	capv1alpha1 "github.com/milo-os/assistant/pkg/apis/capabilities/v1alpha1"
 )
 
@@ -612,6 +613,7 @@ func (w *StatusWriter) write(ctx context.Context, item statusWrite) {
 	}
 	req.Header.Set("Content-Type", mergePatchContentType)
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", version.UserAgent(version.Controller))
 	if w.token != "" {
 		req.Header.Set("Authorization", "Bearer "+w.token)
 	}

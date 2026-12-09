@@ -28,6 +28,8 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2aclient/agentcard"
+
+	"github.com/milo-os/assistant/internal/version"
 )
 
 // TokenSource yields a bearer token for the assistant service. It is called
@@ -52,7 +54,8 @@ type serviceClient struct {
 
 // resolveCard fetches the A2A agent card from the service's well-known path.
 func resolveCard(ctx context.Context, baseURL string) (*a2a.AgentCard, error) {
-	return agentcard.DefaultResolver.Resolve(ctx, baseURL)
+	return agentcard.DefaultResolver.Resolve(ctx, baseURL,
+		agentcard.WithRequestHeader("User-Agent", version.UserAgent(version.CLI)))
 }
 
 // newClient resolves the card and builds an a2a-go client bound to the
@@ -286,8 +289,8 @@ func (r *httpErrRecorder) last() (int, string) {
 const maxErrBody = 8 << 10
 
 // bearerTransport is an http.RoundTripper that injects "Authorization: Bearer
-// <token>" on every request, and records the body of any error response for
-// [httpErrRecorder].
+// <token>" and this CLI's User-Agent on every request, and records the body of
+// any error response for [httpErrRecorder].
 type bearerTransport struct {
 	token TokenSource
 	errs  *httpErrRecorder
@@ -299,6 +302,7 @@ func (t bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	base = version.RoundTripper(version.CLI, base)
 	if t.token != nil {
 		token, err := t.token()
 		if err != nil {

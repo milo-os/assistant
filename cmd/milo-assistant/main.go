@@ -21,10 +21,12 @@ import (
 	"go.datum.net/datumctl/plugin"
 
 	"github.com/milo-os/assistant/internal/patchcli"
+	appversion "github.com/milo-os/assistant/internal/version"
 )
 
 // version is stamped at build time with -ldflags "-X main.version=v1.2.3". It
-// is reported through the --plugin-manifest handshake and nowhere else.
+// is reported through the --plugin-manifest handshake and, copied into
+// internal/version, in the User-Agent of every request.
 var version = "dev"
 
 func main() {
@@ -39,6 +41,8 @@ func main() {
 		APIVersion:    1,
 		MinAPIVersion: 1,
 	})
+
+	appversion.Version = version
 
 	// Authentication failures should point at datumctl, not at the standalone
 	// CLI's PATCH_TOKEN, which plays no part here.

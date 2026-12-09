@@ -1,9 +1,17 @@
 package main
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/server/options"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"github.com/milo-os/assistant/internal/config"
 )
@@ -48,6 +56,39 @@ func TestRequestHeaderUIDHeadersAccepted(t *testing.T) {
 	if errs := opts.RequestHeader.Validate(); len(errs) > 0 {
 		t.Fatalf("--requestheader-uid-headers rejected, so the caller's UID would "+
 			"be dropped and Milo would deny every request: %v", errs)
+	}
+}
+
+// The delegated clients are built by client-go, which stamps its own default
+// User-Agent outside any custom round tripper. This drives a real clientset
+// through the wrapper the options carry, because a wrapper that merely
+// defaulted the header would be silently overruled.
+func TestDelegatedClientsIdentifyThisServer(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind":"SubjectAccessReview","apiVersion":"authorization.k8s.io/v1"}`))
+	}))
+	defer srv.Close()
+
+	o := newServerOptions()
+	if o.Recommended.Authentication.CustomRoundTripperFn == nil {
+		t.Fatal("delegated authentication has no User-Agent round tripper")
+	}
+	cfg := &rest.Config{Host: srv.URL}
+	cfg.Wrap(o.Recommended.Authorization.CustomRoundTripperFn)
+	client, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		t.Fatalf("NewForConfig: %v", err)
+	}
+	_, err = client.AuthorizationV1().SubjectAccessReviews().Create(context.Background(),
+		&authorizationv1.SubjectAccessReview{}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("SubjectAccessReview: %v", err)
+	}
+	if !strings.HasPrefix(got, "datum-assistant-apiserver/") {
+		t.Fatalf("User-Agent = %q", got)
 	}
 }
 

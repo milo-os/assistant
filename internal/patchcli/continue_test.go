@@ -98,10 +98,10 @@ func TestContinueContextIDReportsALookupFailure(t *testing.T) {
 }
 
 func TestRequestRenamePostsTheConversationAndName(t *testing.T) {
-	var gotPath, gotAuth string
+	var gotPath, gotAuth, gotAgent string
 	var gotBody map[string]string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
+		gotPath, gotAuth, gotAgent = r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("User-Agent")
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
 		_, _ = w.Write([]byte(`{"renamed":true,"name":"dfw quota escalation"}`))
 	}))
@@ -117,6 +117,9 @@ func TestRequestRenamePostsTheConversationAndName(t *testing.T) {
 	}
 	if gotAuth != "Bearer tok-123" {
 		t.Errorf("Authorization = %q", gotAuth)
+	}
+	if !strings.HasPrefix(gotAgent, "datumctl-assistant/") {
+		t.Errorf("User-Agent = %q", gotAgent)
 	}
 	want := map[string]string{"contextId": "ctx-1", "projectName": "demo", "name": "dfw quota escalation"}
 	for k, v := range want {
