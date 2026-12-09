@@ -148,7 +148,7 @@ func chatStreamHandler(runner assistanta2a.AgentRunner, turns *ChatTurns, store 
 		// portal's, today — doesn't cut the stream. See package sse.
 		stopKeepAlive := out.KeepAlive(chatStreamKeepAlive)
 		defer stopKeepAlive()
-		streamTurn(ctx, out, turn, 0)
+		streamTurn(ctx, turns.closing, out, turn, 0)
 	}
 }
 

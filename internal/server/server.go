@@ -4,7 +4,8 @@
 // alias), the POST /a2a JSON-RPC endpoint, and POST
 // /chat/conversations/{contextId}/sendmessage — a second front door onto the
 // same Runner in a flat SSE vocabulary, for callers that don't speak A2A (see
-// chat_stream.go), with its resume and cancel routes (see chat_turns.go). The A2A protocol itself (JSON-RPC framing, SSE, task store)
+// chat_stream.go), with its resume and cancel routes (see chat_turns.go).
+// The A2A protocol itself (JSON-RPC framing, SSE, task store)
 // is owned by a2a-go; this package adds the mux, the auth middleware,
 // request-id correlation, operational metrics, and the dependency wiring.
 package server
@@ -166,7 +167,7 @@ func New(deps Deps) http.Handler {
 	// semantics, different wire shape.
 	// A turn outlives its request: it is recorded in the task store, and a
 	// client that lost the stream reconnects or cancels by the task id the
-	// stream's first frame carried — see chat_turns.go.
+	// stream's first frame carried. See chat_turns.go.
 	turns := deps.ChatTurns
 	if turns == nil {
 		turns = NewChatTurns()

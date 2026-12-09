@@ -79,6 +79,10 @@ type ChatTurns struct {
 	mu    sync.Mutex
 	turns map[string]*chatTurn
 	wg    sync.WaitGroup
+	// closing is closed when the server starts shutting down, ending every
+	// stream that watches a turn (see [ChatTurns.AttachTo]).
+	closing     chan struct{}
+	closingOnce sync.Once
 
 	retain, cancelPoll, resumePoll, staleAfter, drainWait time.Duration
 }
@@ -87,6 +91,7 @@ type ChatTurns struct {
 func NewChatTurns() *ChatTurns {
 	return &ChatTurns{
 		turns:      map[string]*chatTurn{},
+		closing:    make(chan struct{}),
 		retain:     chatTurnRetain,
 		cancelPoll: chatCancelPollInterval,
 		resumePoll: chatResumePollInterval,
@@ -136,6 +141,18 @@ func (c *ChatTurns) get(id string) *chatTurn {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.turns[id]
+}
+
+// AttachTo makes srv's Shutdown end every stream watching a turn, instead of
+// waiting for the turns to finish. Without it Shutdown would wait on those
+// requests until its deadline, since a stream only ends with its turn, and the
+// client would lose it at the deadline anyway. Ended early, a client
+// reconnects (see chatResumeHandler) to a replica still serving, which follows
+// the turn through the task store while this one drains it.
+func (c *ChatTurns) AttachTo(srv *http.Server) {
+	srv.RegisterOnShutdown(func() {
+		c.closingOnce.Do(func() { close(c.closing) })
+	})
 }
 
 // Drain waits for every running turn to finish. When ctx ends first it
@@ -257,9 +274,9 @@ func encodeFrame(frame map[string]any) []byte {
 }
 
 // streamTurn writes t's frames from index after on to out until the turn
-// ends, the client goes away (a write fails or ctx ends), or both. It never
-// affects the turn itself.
-func streamTurn(ctx context.Context, out *sse.Writer, t *chatTurn, after int) {
+// ends, the client goes away (a write fails or ctx ends), or the server
+// starts shutting down (closing). It never affects the turn itself.
+func streamTurn(ctx context.Context, closing <-chan struct{}, out *sse.Writer, t *chatTurn, after int) {
 	i := after
 	for {
 		frames, done, changed := t.since(i)
@@ -275,6 +292,8 @@ func streamTurn(ctx context.Context, out *sse.Writer, t *chatTurn, after int) {
 		select {
 		case <-changed:
 		case <-ctx.Done():
+			return
+		case <-closing:
 			return
 		}
 	}
@@ -488,16 +507,16 @@ func chatResumeHandler(turns *ChatTurns, store a2astore.Store, authenticator aut
 		stop := out.KeepAlive(chatStreamKeepAlive)
 		defer stop()
 		if local != nil {
-			streamTurn(r.Context(), out, local, after)
+			streamTurn(r.Context(), turns.closing, out, local, after)
 			return
 		}
-		waitStoredTurn(r.Context(), out, store, stored, turns.resumePoll, turns.staleAfter, logger)
+		waitStoredTurn(r.Context(), turns.closing, out, store, stored, turns.resumePoll, turns.staleAfter, logger)
 	}
 }
 
 // waitStoredTurn serves a reconnect from the task store: the turn frame, then
 // the done frame once the task ends.
-func waitStoredTurn(ctx context.Context, out *sse.Writer, store a2astore.Store, stored *a2astore.StoredTask,
+func waitStoredTurn(ctx context.Context, closing <-chan struct{}, out *sse.Writer, store a2astore.Store, stored *a2astore.StoredTask,
 	every, staleAfter time.Duration, logger *slog.Logger,
 ) {
 	task := stored.Task
@@ -519,6 +538,8 @@ func waitStoredTurn(ctx context.Context, out *sse.Writer, store a2astore.Store, 
 		}
 		select {
 		case <-ctx.Done():
+			return
+		case <-closing:
 			return
 		case <-tick.C:
 		}
