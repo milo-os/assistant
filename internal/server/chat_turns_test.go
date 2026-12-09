@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -521,3 +522,54 @@ func TestChatTurns_DrainWaitsThenCancels(t *testing.T) {
 	}
 	waitTaskState(t, store, taskID, a2a.TaskStateCanceled)
 }
+
+// Shutting the HTTP server down with a client still watching a long turn
+// returns promptly instead of waiting on that stream until the deadline, and
+// the drain that follows cancels the turn so it still records its end. This
+// is the order boot runs them in.
+func TestChatTurns_ShutdownWithAnAttachedClient(t *testing.T) {
+	store := newTestTaskStore(t)
+	runner := newGatedRunner()
+	authn, authz := testAuth()
+	turns := NewChatTurns()
+	ts := httptest.NewUnstartedServer(New(Deps{
+		Config: testConfig(t), Logger: logger.Silent(),
+		Authenticator: authn, Authorizer: authz, Runner: runner,
+		TaskStore: store, ChatTurns: turns,
+	}))
+	turns.AttachTo(ts.Config)
+	ts.Start()
+	t.Cleanup(ts.Close)
+
+	res := postChatStream(t, ts, goodToken, "c1", project, map[string]any{"text": "hi"})
+	defer res.Body.Close()
+	first := readFramesUntilOpen(t, res, "text_delta") // the client stays attached
+	taskID := first[0].TaskID
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := ts.Config.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown = %v after %s, want it to end the attached stream and return", err, time.Since(start))
+	}
+
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelDrain()
+	turns.Drain(drainCtx)
+	if r := runner.waitEnded(t); r.State != assistanta2a.RunCanceled {
+		t.Fatalf("turn ended %s, want canceled by the drain", r.State)
+	}
+	waitTaskState(t, store, taskID, a2a.TaskStateCanceled)
+}
+
+// readFramesUntilOpen is readFramesUntil without closing the body.
+func readFramesUntilOpen(t *testing.T, res *http.Response, stop string) []chatFrame {
+	t.Helper()
+	body := res.Body
+	res.Body = nopReadCloser{body}
+	return readFramesUntil(t, res, stop)
+}
+
+type nopReadCloser struct{ io.Reader }
+
+func (nopReadCloser) Close() error { return nil }

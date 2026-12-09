@@ -11,6 +11,11 @@ import (
 // instead of showing a raw error. It is empty for a completed turn and for a
 // canceled one: a cancel is the user's or the connection's doing, not a
 // failure to explain.
+//
+// The agent sets only model_unavailable, limit_exceeded and internal today.
+// The other three complete the set clients handle: a caller who is signed
+// out or cannot use the project is refused with a 401 or 403 before any turn
+// runs, and no failure inside a turn means either yet.
 type Reason string
 
 const (
