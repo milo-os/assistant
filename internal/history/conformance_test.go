@@ -112,6 +112,79 @@ func storeConformance(t *testing.T, newStore func(t *testing.T) interface {
 		}
 	})
 
+	t.Run("paging past 100 lists every conversation once, in order", func(t *testing.T) {
+		s := newStore(t)
+		project, _ := fresh("paging")
+		const total = 250
+		for i := 0; i < total; i++ {
+			if err := s.Append(ctx, project, fmt.Sprintf("c%03d", i), Turn{UserText: "u", AssistantText: "a"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The unpaged default is still capped at 100, as before paging.
+		if first, err := s.ListConversations(ctx, project, ListOptions{}); err != nil || len(first) != 100 {
+			t.Fatalf("default listing = %d rows, %v; want 100", len(first), err)
+		}
+		got := walkPages(t, s, project, ListOptions{Limit: 100})
+		if len(got) != total {
+			t.Fatalf("paged listing = %d rows, want %d", len(got), total)
+		}
+		assertListingOrder(t, got)
+		// Newest first: the last conversation created was the last active.
+		if got[0].ContextID != fmt.Sprintf("c%03d", total-1) || got[total-1].ContextID != "c000" {
+			t.Fatalf("listing runs %s..%s, want c%03d..c000", got[0].ContextID, got[total-1].ContextID, total-1)
+		}
+	})
+
+	t.Run("paging stays on its archive side", func(t *testing.T) {
+		s := newStore(t)
+		project, _ := fresh("paging-archived")
+		for i := 0; i < 7; i++ {
+			id := fmt.Sprintf("c%d", i)
+			if err := s.Append(ctx, project, id, Turn{UserText: "u", AssistantText: "a"}); err != nil {
+				t.Fatal(err)
+			}
+			if i%2 == 0 {
+				if err := s.SetArchived(ctx, project, id, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if got := walkPages(t, s, project, ListOptions{Limit: 2, Archived: true}); len(got) != 4 {
+			t.Fatalf("archived pages = %d rows, want 4", len(got))
+		}
+		if got := walkPages(t, s, project, ListOptions{Limit: 2}); len(got) != 3 {
+			t.Fatalf("active pages = %d rows, want 3", len(got))
+		}
+	})
+
+	t.Run("a conversation active between pages is listed at most once", func(t *testing.T) {
+		s := newStore(t)
+		project, _ := fresh("paging-moving")
+		for i := 0; i < 5; i++ {
+			if err := s.Append(ctx, project, fmt.Sprintf("c%d", i), Turn{UserText: "u", AssistantText: "a"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		page1, err := s.ListConversations(ctx, project, ListOptions{Limit: 2})
+		if err != nil || len(page1) != 2 {
+			t.Fatalf("page 1 = %v, %v", page1, err)
+		}
+		// c4 was on page 1. New activity moves it to the top, ahead of the
+		// cursor, so the rest of the walk must not list it again.
+		if err := s.Append(ctx, project, "c4", Turn{UserText: "u2", AssistantText: "a2"}); err != nil {
+			t.Fatal(err)
+		}
+		cur := CursorOf(page1[1])
+		rest, err := s.ListConversations(ctx, project, ListOptions{Limit: 10, After: &cur})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ids := contextIDs(rest); ids != "c2 c1 c0" {
+			t.Fatalf("rest of the walk = %q, want \"c2 c1 c0\"", ids)
+		}
+	})
+
 	t.Run("title is the opening user message, surviving compaction", func(t *testing.T) {
 		s := newStore(t)
 		project, contextID := fresh("title")
@@ -807,6 +880,52 @@ func appendTurns(t *testing.T, s Store, project, contextID string, from, to int)
 	}
 }
 
+// walkPages lists a project page by page the way the apiserver does, starting
+// each page after the last row of the previous one, until a short page.
+func walkPages(t *testing.T, s Lister, project string, opts ListOptions) []Conversation {
+	t.Helper()
+	var all []Conversation
+	for pages := 0; ; pages++ {
+		if pages > 1000 {
+			t.Fatal("paging did not terminate")
+		}
+		page, err := s.ListConversations(context.Background(), project, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, page...)
+		if len(page) < opts.Limit {
+			return all
+		}
+		cur := CursorOf(page[len(page)-1])
+		opts.After = &cur
+	}
+}
+
+// assertListingOrder fails unless rows are unique and strictly in listing
+// order: newest activity first, then context id descending.
+func assertListingOrder(t *testing.T, rows []Conversation) {
+	t.Helper()
+	seen := map[string]bool{}
+	for i, c := range rows {
+		if seen[c.ContextID] {
+			t.Fatalf("%s listed twice", c.ContextID)
+		}
+		seen[c.ContextID] = true
+		if i > 0 && !listsBefore(rows[i-1], c) {
+			t.Fatalf("rows %d and %d out of order: %+v then %+v", i-1, i, rows[i-1], c)
+		}
+	}
+}
+
+func contextIDs(rows []Conversation) string {
+	ids := make([]string, len(rows))
+	for i, c := range rows {
+		ids[i] = c.ContextID
+	}
+	return strings.Join(ids, " ")
+}
+
 // userTexts joins the turns' user texts with spaces, for compact assertions.
 func userTexts(turns []Turn) string {
 	parts := make([]string, len(turns))
@@ -861,4 +980,54 @@ func TestPostgresStoreBadURLFailsFast(t *testing.T) {
 	if err == nil {
 		t.Fatal("want an error for an unreachable database (no silent fallback)")
 	}
+}
+
+// listingTies pages through conversations that all share one last-active
+// time, which only the context-id tie-break can order. flatten sets every
+// conversation in the project to the same time.
+func listingTies(t *testing.T, s interface {
+	Store
+	Lister
+}, flatten func(project string, at time.Time)) {
+	ctx := context.Background()
+	project := "proj-ties-" + uniqueSuffix(t)
+	const total = 23
+	for i := 0; i < total; i++ {
+		if err := s.Append(ctx, project, fmt.Sprintf("c%02d", i), Turn{UserText: "u", AssistantText: "a"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flatten(project, time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	got := walkPages(t, s, project, ListOptions{Limit: 5})
+	if len(got) != total {
+		t.Fatalf("paged listing = %d rows, want %d", len(got), total)
+	}
+	assertListingOrder(t, got)
+}
+
+func TestMemoryStoreListingTies(t *testing.T) {
+	s := NewMemoryStore()
+	listingTies(t, s, func(project string, at time.Time) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for key, m := range s.meta {
+			if key.project == project {
+				m.lastActiveAt = at
+			}
+		}
+	})
+}
+
+func TestPostgresStoreListingTies(t *testing.T) {
+	s, err := NewPostgresStore(context.Background(), testdb.URL(t), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(s.Close)
+	listingTies(t, s, func(project string, at time.Time) {
+		if _, err := s.pool.Exec(context.Background(),
+			`UPDATE conversations SET last_active_at = $2 WHERE project_name = $1`, project, at); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -43,23 +44,19 @@ const listTitleWidth = 60
 // first — the ones not archived, or with --archived only the archive.
 func runConversationsList(ctx context.Context, inv Invocation, io Io) int {
 	view := ReadViewFor(inv)
-	out, err := view.get(ctx, inv.Project, conversationsListPath(inv.Project, inv.Archived))
+	list, err := listAllConversations(ctx, view, inv.Project, inv.Archived)
 	if err != nil {
-		io.Err("patch: " + readViewErrorText(view, err) + "\n")
-		return 1
-	}
-
-	var list assistantv1alpha1.ConversationList
-	if err := json.Unmarshal(out, &list); err != nil {
-		io.Err("patch: could not parse conversations response: " + err.Error() + "\n")
+		io.Err("patch: " + err.Error() + "\n")
 		return 1
 	}
 
 	if inv.JSON {
-		io.Out(string(out))
-		if !strings.HasSuffix(string(out), "\n") {
-			io.Out("\n")
+		out, err := json.Marshal(list)
+		if err != nil {
+			io.Err("patch: could not encode conversations: " + err.Error() + "\n")
+			return 1
 		}
+		io.Out(string(out) + "\n")
 		return 0
 	}
 
@@ -259,26 +256,76 @@ func continueContextID(ctx context.Context, inv Invocation, io Io) string {
 	return id
 }
 
-// conversationsPath, conversationsListPath, conversationPath and messagesPath
+// conversationsPath, conversationsPagePath, conversationPath and messagesPath
 // build the group-relative paths both transports use. Kept together so the
 // list view and the TUI picker cannot drift apart.
 func conversationsPath(project string) string {
 	return fmt.Sprintf("/apis/assistant.miloapis.com/v1alpha1/namespaces/%s/conversations", project)
 }
 
-// archivedFieldSelector is the query that lists the archive instead of the
-// everyday listing — the one field selector the conversations API serves.
-var archivedFieldSelector = "?fieldSelector=" + url.QueryEscape("spec.archived=true")
+// listPageSize is how many conversations each list request asks for. It is
+// kubectl's own chunk size: large enough that most projects list in one
+// request, small enough that no single response is unbounded.
+const listPageSize = 500
 
-// conversationsListPath is the listing: the default (not archived) view, or
-// with archived the archive. The default is sent with no selector at all
-// rather than spec.archived=false, so this client keeps working against an
-// apiserver that predates the field.
-func conversationsListPath(project string, archived bool) string {
+// maxListPages stops a listing that never ends, which only a misbehaving
+// server could cause. At listPageSize it is half a million conversations.
+const maxListPages = 1000
+
+// conversationsPagePath is one page of the listing: the archive side, the
+// page size, and the continue token from the previous page ("" for the
+// first). The default side is sent with no selector at all rather than
+// spec.archived=false, so this client keeps working against an apiserver
+// that predates the field.
+func conversationsPagePath(project string, archived bool, token string) string {
+	q := url.Values{}
 	if archived {
-		return conversationsPath(project) + archivedFieldSelector
+		q.Set("fieldSelector", "spec.archived=true")
 	}
-	return conversationsPath(project)
+	q.Set("limit", strconv.Itoa(listPageSize))
+	if token != "" {
+		q.Set("continue", token)
+	}
+	return conversationsPath(project) + "?" + q.Encode()
+}
+
+// listAllConversations reads every conversation on one side of the archive,
+// following metadata.continue until the server stops sending one. Before
+// paging, the server cut every listing off at 100 without saying so
+// (milo-os/assistant#100). A server from before paging honors any limit with
+// no cap and never sends continue, so against one this reads a single page of
+// up to listPageSize rows (500, more than the 100 it read before) and stops.
+//
+// The result is one list with no continue of its own, in the server's order,
+// newest activity first. Errors are rendered for a person to read.
+func listAllConversations(ctx context.Context, view ReadView, project string, archived bool) (assistantv1alpha1.ConversationList, error) {
+	var all assistantv1alpha1.ConversationList
+	token := ""
+	for page := 0; ; page++ {
+		if page == maxListPages {
+			return all, fmt.Errorf("the conversations listing did not end after %d pages", maxListPages)
+		}
+		out, err := view.get(ctx, project, conversationsPagePath(project, archived, token))
+		if err != nil {
+			return all, errors.New(readViewErrorText(view, err))
+		}
+		var list assistantv1alpha1.ConversationList
+		if err := json.Unmarshal(out, &list); err != nil {
+			return all, fmt.Errorf("could not parse conversations response: %w", err)
+		}
+		if page == 0 {
+			all.TypeMeta = list.TypeMeta
+			all.ResourceVersion = list.ResourceVersion
+		}
+		all.Items = append(all.Items, list.Items...)
+		if list.Continue == "" {
+			return all, nil
+		}
+		if list.Continue == token {
+			return all, errors.New("the conversations listing repeated its continue token")
+		}
+		token = list.Continue
+	}
 }
 
 // conversationPath addresses one conversation. Unlike the read paths, the id

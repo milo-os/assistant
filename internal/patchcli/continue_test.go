@@ -277,7 +277,7 @@ func TestConversationsListArchivedSendsTheFieldSelector(t *testing.T) {
 	if code := inv.Execute(context.Background(), &out); code != 0 {
 		t.Fatalf("code = %d, stderr %s", code, out.err.String())
 	}
-	if api.query != "fieldSelector=spec.archived%3Dtrue" {
+	if api.query != "fieldSelector=spec.archived%3Dtrue&limit=500" {
 		t.Errorf("query = %q, want the spec.archived=true selector", api.query)
 	}
 	if !strings.Contains(out.err.String(), "no archived conversations in project demo") {
@@ -285,7 +285,7 @@ func TestConversationsListArchivedSendsTheFieldSelector(t *testing.T) {
 	}
 
 	inv.Archived = false
-	if code := inv.Execute(context.Background(), &out); code != 0 || api.query != "" {
+	if code := inv.Execute(context.Background(), &out); code != 0 || api.query != "limit=500" {
 		t.Fatalf("default list code=%d query=%q, want no selector", code, api.query)
 	}
 }

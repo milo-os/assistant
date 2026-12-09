@@ -446,12 +446,8 @@ func (m *chatModel) reloadPickerList() tea.Cmd {
 func (m *chatModel) loadPickerList() tea.Cmd {
 	ctx, view, project, archived := m.ctx, m.view, m.project, m.picker.archived
 	return func() tea.Msg {
-		out, err := view.get(ctx, project, conversationsListPath(project, archived))
+		list, err := listAllConversations(ctx, view, project, archived)
 		if err != nil {
-			return pickerListMsg{archived: archived, err: errors.New(readViewErrorText(view, err))}
-		}
-		var list assistantv1alpha1.ConversationList
-		if err := json.Unmarshal(out, &list); err != nil {
 			return pickerListMsg{archived: archived, err: err}
 		}
 		sort.SliceStable(list.Items, func(i, j int) bool {

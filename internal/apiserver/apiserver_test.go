@@ -3,6 +3,7 @@ package apiserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -208,5 +209,71 @@ func TestWireAppendUnarchives(t *testing.T) {
 	}
 	if code, obj := do(t, srv, http.MethodGet, conversationsURL+"/ctx-a", "", ""); code != http.StatusOK || field(obj, "spec", "archived") != nil {
 		t.Fatalf("get after append = %d %v, want unarchived", code, obj)
+	}
+}
+
+// Paging is the generic handler's continue query parameter reaching List and
+// List's continue reaching metadata.continue in the served JSON. Neither end
+// is visible to the storage tests.
+func TestWireListPagesWithContinue(t *testing.T) {
+	srv, store := newTestAPI(t)
+	for i := 0; i < 148; i++ {
+		if err := store.Append(context.Background(), "demo", fmt.Sprintf("more-%03d", i), history.Turn{UserText: "u", AssistantText: "a"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	seen := map[string]bool{}
+	path := conversationsURL
+	for pages := 1; ; pages++ {
+		code, list := do(t, srv, http.MethodGet, path, "", "")
+		if code != http.StatusOK {
+			t.Fatalf("page %d = %d %v", pages, code, list)
+		}
+		for _, n := range names(list) {
+			if seen[n] {
+				t.Fatalf("%s listed twice", n)
+			}
+			seen[n] = true
+		}
+		token, _ := field(list, "metadata", "continue").(string)
+		if token == "" {
+			if pages != 2 {
+				t.Fatalf("listing took %d pages, want 2 at the default 100", pages)
+			}
+			break
+		}
+		if pages > 2 {
+			t.Fatal("paging did not terminate")
+		}
+		path = conversationsURL + "?continue=" + url.QueryEscape(token)
+	}
+	if len(seen) != 150 {
+		t.Fatalf("listed %d conversations, want 150", len(seen))
+	}
+
+	if code, body := do(t, srv, http.MethodGet, conversationsURL+"?continue=garbage", "", ""); code != http.StatusBadRequest {
+		t.Fatalf("garbage continue = %d %v, want 400", code, body)
+	}
+}
+
+// The largest limit a client can send is still a valid one: it is served
+// in capped pages over the wire rather than ending the list early.
+func TestWireListLargeLimit(t *testing.T) {
+	srv, store := newTestAPI(t)
+	for i := 0; i < 1000; i++ {
+		if err := store.Append(context.Background(), "demo", fmt.Sprintf("more-%04d", i), history.Turn{UserText: "u", AssistantText: "a"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const limit = "?limit=9223372036854775807"
+	code, list := do(t, srv, http.MethodGet, conversationsURL+limit, "", "")
+	token, _ := field(list, "metadata", "continue").(string)
+	if code != http.StatusOK || len(names(list)) != 1000 || token == "" {
+		t.Fatalf("first page = %d, %d items, continue %q; want 200, 1000 and a continue", code, len(names(list)), token)
+	}
+	code, list = do(t, srv, http.MethodGet, conversationsURL+limit+"&continue="+url.QueryEscape(token), "", "")
+	if code != http.StatusOK || len(names(list)) != 2 || field(list, "metadata", "continue") != nil {
+		t.Fatalf("second page = %d %v, want the last 2 rows and no continue", code, names(list))
 	}
 }

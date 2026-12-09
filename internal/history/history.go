@@ -478,7 +478,8 @@ func (s *MemoryStore) Delete(_ context.Context, projectName, contextID string) e
 }
 
 // ListConversations implements [Lister]: the project's conversations on the
-// archived side opts selects, newest activity first. A limit <= 0 uses 100.
+// archived side opts selects, newest activity first, starting after opts.After
+// when set. A limit <= 0 uses 100.
 func (s *MemoryStore) ListConversations(_ context.Context, projectName string, opts ListOptions) ([]Conversation, error) {
 	limit := opts.Limit
 	if limit <= 0 {
@@ -495,7 +496,7 @@ func (s *MemoryStore) ListConversations(_ context.Context, projectName string, o
 		if archived := !m.archivedAt.IsZero(); archived != opts.Archived {
 			continue
 		}
-		out = append(out, Conversation{
+		c := Conversation{
 			ProjectName:  key.project,
 			ContextID:    key.context,
 			CreatedAt:    m.createdAt,
@@ -504,9 +505,13 @@ func (s *MemoryStore) ListConversations(_ context.Context, projectName string, o
 			Title:        TitleOf(openingUserText(turns)),
 			Name:         m.name,
 			ArchivedAt:   m.archivedAt,
-		})
+		}
+		if opts.After != nil && opts.After.excludes(c) {
+			continue
+		}
+		out = append(out, c)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].LastActiveAt.After(out[j].LastActiveAt) })
+	sort.Slice(out, func(i, j int) bool { return listsBefore(out[i], out[j]) })
 	if len(out) > limit {
 		out = out[:limit]
 	}
