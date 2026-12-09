@@ -4,7 +4,8 @@
 // alias), the POST /a2a JSON-RPC endpoint, and POST
 // /chat/conversations/{contextId}/sendmessage — a second front door onto the
 // same Runner in a flat SSE vocabulary, for callers that don't speak A2A (see
-// chat_stream.go). The A2A protocol itself (JSON-RPC framing, SSE, task store)
+// chat_stream.go), with its resume and cancel routes (see chat_turns.go).
+// The A2A protocol itself (JSON-RPC framing, SSE, task store)
 // is owned by a2a-go; this package adds the mux, the auth middleware,
 // request-id correlation, operational metrics, and the dependency wiring.
 package server
@@ -63,6 +64,11 @@ type Deps struct {
 	// injects the durable Postgres store (internal/taskstore) when a conversation
 	// store URL is configured.
 	TaskStore a2astore.Store
+
+	// ChatTurns tracks the portal chat turns this process runs (see
+	// chat_turns.go), which outlive the requests that start them. Boot passes
+	// one so shutdown can [ChatTurns.Drain] it; nil makes a private one.
+	ChatTurns *ChatTurns
 
 	// ReadyCheck reports dependency readiness for GET /readyz. Nil ⇒ always
 	// ready (dev, no external dependencies). It must be cheap and bounded — the
@@ -159,7 +165,16 @@ func New(deps Deps) http.Handler {
 	// that don't want to speak A2A's JSON-RPC framing — see chat_stream.go. Same
 	// bearer-token authn/project authz as POST /a2a, same Runner and turn
 	// semantics, different wire shape.
-	mux.Handle("POST /chat/conversations/{contextId}/sendmessage", chatStreamHandler(deps.Runner, deps.Authenticator, deps.Authorizer, logger))
+	// A turn outlives its request: it is recorded in the task store, and a
+	// client that lost the stream reconnects or cancels by the task id the
+	// stream's first frame carried. See chat_turns.go.
+	turns := deps.ChatTurns
+	if turns == nil {
+		turns = NewChatTurns()
+	}
+	mux.Handle("POST /chat/conversations/{contextId}/sendmessage", chatStreamHandler(deps.Runner, turns, store, deps.Authenticator, deps.Authorizer, logger))
+	mux.Handle("GET /chat/conversations/{contextId}/turns/{taskId}", chatResumeHandler(turns, store, deps.Authenticator, deps.Authorizer, logger))
+	mux.Handle("POST /chat/conversations/{contextId}/turns/{taskId}/cancel", chatCancelHandler(turns, store, deps.Authenticator, deps.Authorizer, logger))
 
 	// Outer-to-inner: tracing → request-id/logging → metrics → routes.
 	// otelhttp is outermost so it extracts an inbound W3C traceparent (or

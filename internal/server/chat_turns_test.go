@@ -1,0 +1,611 @@
+package server
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	a2astore "github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+
+	assistanta2a "github.com/milo-os/assistant/internal/a2a"
+	"github.com/milo-os/assistant/internal/agentwiring"
+	"github.com/milo-os/assistant/internal/config"
+	"github.com/milo-os/assistant/internal/history"
+	"github.com/milo-os/assistant/internal/logger"
+	"github.com/milo-os/assistant/internal/taskstore"
+	"github.com/milo-os/assistant/internal/testdb"
+)
+
+// gatedRunner streams "first " at once, then waits for release (or for its
+// context to end) before streaming "second" and finishing. It reports how its
+// context looked when it finished, so a test can tell a turn that ran to the
+// end from one that was canceled underneath it.
+type gatedRunner struct {
+	release chan struct{}
+	started chan struct{}
+	ended   chan assistanta2a.RunResult
+
+	mu     sync.Mutex
+	ctxErr error
+}
+
+func newGatedRunner() *gatedRunner {
+	return &gatedRunner{
+		release: make(chan struct{}), started: make(chan struct{}, 8),
+		ended: make(chan assistanta2a.RunResult, 8),
+	}
+}
+
+func (g *gatedRunner) Run(ctx context.Context, _ assistanta2a.RunRequest, sink assistanta2a.RunSink) assistanta2a.RunResult {
+	sink.OnTextDelta("first ")
+	g.started <- struct{}{}
+	var res assistanta2a.RunResult
+	select {
+	case <-g.release:
+		sink.OnTextDelta("second")
+		res = assistanta2a.RunResult{State: assistanta2a.RunCompleted, Text: "first second"}
+	case <-ctx.Done():
+		res = assistanta2a.RunResult{State: assistanta2a.RunCanceled, Text: "first "}
+	}
+	g.mu.Lock()
+	g.ctxErr = ctx.Err()
+	g.mu.Unlock()
+	g.ended <- res
+	return res
+}
+
+func (g *gatedRunner) waitEnded(t *testing.T) assistanta2a.RunResult {
+	t.Helper()
+	select {
+	case r := <-g.ended:
+		return r
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn never ended")
+		return assistanta2a.RunResult{}
+	}
+}
+
+func (g *gatedRunner) waitStarted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-g.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn never started")
+	}
+}
+
+// turnServer is one replica: a server over runner, sharing store with any
+// other replica a test builds on the same store.
+type turnServer struct {
+	srv   *httptest.Server
+	turns *ChatTurns
+}
+
+func newTurnServer(t *testing.T, runner assistanta2a.AgentRunner, store a2astore.Store) turnServer {
+	t.Helper()
+	authn, authz := testAuth()
+	turns := NewChatTurns()
+	srv := httptest.NewServer(New(Deps{
+		Config: testConfig(t), Logger: logger.Silent(),
+		Authenticator: authn, Authorizer: authz, Runner: runner,
+		TaskStore: store, ChatTurns: turns,
+	}))
+	t.Cleanup(srv.Close)
+	return turnServer{srv: srv, turns: turns}
+}
+
+// newTestTaskStore is the task store a test's replicas share: in memory, or
+// Postgres under TestChatTurn_OnPostgres.
+var newTestTaskStore = func(t *testing.T) a2astore.Store {
+	return a2astore.NewInMemory(&a2astore.InMemoryStoreConfig{
+		Authenticator: func(context.Context) (string, error) { return "assistant", nil },
+	})
+}
+
+// The task store is what carries a turn between replicas, so the tests that
+// depend on it run again on the durable store production uses.
+func TestChatTurn_OnPostgres(t *testing.T) {
+	dbURL := testdb.URL(t)
+	old := newTestTaskStore
+	newTestTaskStore = func(t *testing.T) a2astore.Store {
+		pg, err := taskstore.NewPostgresStore(context.Background(), dbURL, logger.Silent())
+		if err != nil {
+			t.Fatalf("connect task store: %v", err)
+		}
+		t.Cleanup(pg.Close)
+		return pg
+	}
+	t.Cleanup(func() { newTestTaskStore = old })
+	for _, tc := range []struct {
+		name string
+		fn   func(*testing.T)
+	}{
+		{"disconnect mid-turn still completes", TestChatTurn_DisconnectMidTurnStillCompletes},
+		{"resume on another replica", TestChatTurn_ResumeOnAnotherReplica},
+		{"resume of a lost turn fails", TestChatTurn_ResumeOfALostTurnFails},
+		{"cancel interrupts", TestChatTurn_CancelInterrupts},
+		{"cancel from another replica", TestChatTurn_CancelFromAnotherReplica},
+		{"done frame carries reason", TestChatTurn_DoneFrameCarriesReason},
+		{"scoped", TestChatTurn_ResumeAndCancelAreScoped},
+	} {
+		t.Run(tc.name, tc.fn)
+	}
+}
+
+// shortTurnTimers makes the store polling fast enough for a test.
+func shortTurnTimers(t *testing.T) {
+	t.Helper()
+	oldCancel, oldResume := chatCancelPollInterval, chatResumePollInterval
+	chatCancelPollInterval, chatResumePollInterval = 10*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { chatCancelPollInterval, chatResumePollInterval = oldCancel, oldResume })
+}
+
+// readFramesUntil reads frames off res until one of type stop arrives, then
+// closes the body: the browser going away mid-turn.
+func readFramesUntil(t *testing.T, res *http.Response, stop string) []chatFrame {
+	t.Helper()
+	defer res.Body.Close()
+	var frames []chatFrame
+	buf := make([]byte, 0, 4096)
+	chunk := make([]byte, 1024)
+	for {
+		n, err := res.Body.Read(chunk)
+		buf = append(buf, chunk[:n]...)
+		for {
+			i := strings.Index(string(buf), "\n\n")
+			if i < 0 {
+				break
+			}
+			event := string(buf[:i])
+			buf = buf[i+2:]
+			if payload, ok := strings.CutPrefix(event, "data: "); ok {
+				f := decodeFrame(t, payload)
+				frames = append(frames, f)
+				if f.Type == stop {
+					return frames
+				}
+			}
+		}
+		if err != nil {
+			t.Fatalf("stream ended before a %s frame: %v (frames %+v)", stop, err, frames)
+		}
+	}
+}
+
+func decodeFrame(t *testing.T, payload string) chatFrame {
+	t.Helper()
+	res := &http.Response{Body: nopCloser{strings.NewReader("data: " + payload + "\n\n")}}
+	frames := readChatFrames(t, res)
+	if len(frames) != 1 {
+		t.Fatalf("decode %q: got %d frames", payload, len(frames))
+	}
+	return frames[0]
+}
+
+type nopCloser struct{ *strings.Reader }
+
+func (nopCloser) Close() error { return nil }
+
+func turnRequest(t *testing.T, method string, srv *httptest.Server, token, contextID, taskID, suffix string, query url.Values) *http.Response {
+	t.Helper()
+	if query == nil {
+		query = url.Values{}
+	}
+	if _, ok := query["projectId"]; !ok {
+		query.Set("projectId", project)
+	}
+	u := srv.URL + "/chat/conversations/" + contextID + "/turns/" + taskID + suffix + "?" + query.Encode()
+	req, _ := http.NewRequest(method, u, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func waitTaskState(t *testing.T, store a2astore.Store, taskID string, want a2a.TaskState) *a2a.Task {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st, err := store.Get(context.Background(), a2a.TaskID(taskID))
+		if err == nil && st.Task.Status.State == want {
+			return st.Task
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("task %s never reached %s (last: %+v, %v)", taskID, want, st, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A dropped connection mid-turn no longer cancels the turn: it runs to the
+// end on an uncanceled context and is recorded as completed with the whole
+// answer.
+func TestChatTurn_DisconnectMidTurnStillCompletes(t *testing.T) {
+	store := newTestTaskStore(t)
+	runner := newGatedRunner()
+	a := newTurnServer(t, runner, store)
+
+	res := postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"})
+	frames := readFramesUntil(t, res, "text_delta") // then the browser goes away
+	taskID := frames[0].TaskID
+	if frames[0].Type != "turn" || taskID == "" {
+		t.Fatalf("first frame = %+v, want the turn frame", frames[0])
+	}
+	waitTaskState(t, store, taskID, a2a.TaskStateWorking)
+
+	close(runner.release)
+	if r := runner.waitEnded(t); r.State != assistanta2a.RunCompleted {
+		t.Fatalf("turn ended %s, want completed", r.State)
+	}
+	runner.mu.Lock()
+	ctxErr := runner.ctxErr
+	runner.mu.Unlock()
+	if ctxErr != nil {
+		t.Fatalf("turn context ended with %v after the client left, want it running to the end", ctxErr)
+	}
+	task := waitTaskState(t, store, taskID, a2a.TaskStateCompleted)
+	if frame := doneFrameFromTask(task); frame["text"] != "first second" {
+		t.Fatalf("recorded answer = %v, want the whole answer", frame)
+	}
+}
+
+// End to end through the real agent and history store: a turn whose client
+// went away as soon as it started is saved in conversation history as
+// completed.
+func TestChatTurn_DisconnectedTurnIsSavedCompleted(t *testing.T) {
+	cfg, err := config.Load(config.MapGetenv(map[string]string{
+		"MODEL_MODE":                "mock",
+		"AUTHN_TOKENREVIEW_API_URL": "https://control-plane.test",
+		"AUTHZ_SAR_API_URL":         "https://control-plane.test",
+		"PUBLIC_BASE_URL":           "http://assistant.test",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, hist, closeRunner, err := agentwiring.NewRunner(context.Background(), cfg, logger.Silent(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeRunner)
+	store := newTestTaskStore(t)
+	a := newTurnServer(t, runner, store)
+
+	const contextID = "0b9e1b0e-9c4b-4a52-8f43-2f7d3d2b6a10"
+	res := postChatStream(t, a.srv, goodToken, contextID, project, map[string]any{"text": "hello there"})
+	frames := readFramesUntil(t, res, "turn")
+	waitTaskState(t, store, frames[0].TaskID, a2a.TaskStateCompleted)
+
+	reader, ok := hist.(history.Reader)
+	if !ok {
+		t.Fatalf("history store %T has no read view", hist)
+	}
+	msgs, err := reader.Messages(context.Background(), project, contextID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 || msgs[0].Content != "hello there" || msgs[1].Status != history.TurnCompleted || msgs[1].Content == "" {
+		t.Fatalf("history = %+v, want the question and a completed answer", msgs)
+	}
+}
+
+// Reconnecting to the replica that runs the turn replays the frames the
+// client missed, from the index it asks for, and follows the turn live.
+func TestChatTurn_ResumeReplaysTheRest(t *testing.T) {
+	runner := newGatedRunner()
+	a := newTurnServer(t, runner, newTestTaskStore(t))
+
+	res := postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"})
+	first := readFramesUntil(t, res, "text_delta") // turn, text_delta: 2 frames
+	taskID := first[0].TaskID
+
+	resume := turnRequest(t, http.MethodGet, a.srv, goodToken, "c1", taskID, "", url.Values{"after": {"2"}})
+	if resume.StatusCode != http.StatusOK {
+		t.Fatalf("resume status = %d", resume.StatusCode)
+	}
+	close(runner.release)
+	rest := readChatFrames(t, resume)
+	if len(rest) != 2 || rest[0].Type != "text_delta" || rest[0].Text != "second" ||
+		rest[1].Type != "done" || rest[1].State != "completed" || rest[1].Text != "first second" {
+		t.Fatalf("resumed frames = %+v, want the second delta and the done frame", rest)
+	}
+
+	// From the start, after the turn ended: the whole stream again.
+	again := readChatFrames(t, turnRequest(t, http.MethodGet, a.srv, goodToken, "c1", taskID, "", nil))
+	if len(again) != 4 || again[0].Type != "turn" || again[3].Type != "done" {
+		t.Fatalf("full replay = %+v", again)
+	}
+}
+
+// Reconnecting to another replica waits on the task store and sends the
+// finished answer.
+func TestChatTurn_ResumeOnAnotherReplica(t *testing.T) {
+	shortTurnTimers(t)
+	store := newTestTaskStore(t)
+	runner := newGatedRunner()
+	a := newTurnServer(t, runner, store)
+	b := newTurnServer(t, nil, store)
+
+	res := postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"})
+	taskID := readFramesUntil(t, res, "text_delta")[0].TaskID
+	waitTaskState(t, store, taskID, a2a.TaskStateWorking)
+
+	resume := turnRequest(t, http.MethodGet, b.srv, goodToken, "c1", taskID, "", nil)
+	if resume.StatusCode != http.StatusOK {
+		t.Fatalf("resume status = %d", resume.StatusCode)
+	}
+	close(runner.release)
+	frames := readChatFrames(t, resume)
+	if len(frames) != 2 || frames[0].Type != "turn" || frames[0].TaskID != taskID ||
+		frames[1].Type != "done" || frames[1].State != "completed" || frames[1].Text != "first second" {
+		t.Fatalf("frames from the other replica = %+v", frames)
+	}
+}
+
+// A task the store still shows running long past any turn deadline belongs to
+// a replica that died: the reconnect reports it failed rather than waiting
+// forever.
+func TestChatTurn_ResumeOfALostTurnFails(t *testing.T) {
+	store := newTestTaskStore(t)
+	b := newTurnServer(t, nil, store)
+	old := time.Now().Add(-time.Hour).UTC()
+	lostID := newRequestID()
+	if _, err := store.Create(context.Background(), &a2a.Task{
+		ID: a2a.TaskID(lostID), ContextID: "c1",
+		Status:   a2a.TaskStatus{State: a2a.TaskStateWorking, Timestamp: &old},
+		Metadata: map[string]any{chatTaskProjectKey: project},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	frames := readChatFrames(t, turnRequest(t, http.MethodGet, b.srv, goodToken, "c1", lostID, "", nil))
+	if len(frames) != 2 || frames[1].State != "failed" || frames[1].Reason != "internal" {
+		t.Fatalf("frames = %+v, want a failed done frame with reason internal", frames)
+	}
+}
+
+// Another project's turn, or the right turn under the wrong conversation, is
+// not found; a project the caller cannot use is forbidden.
+func TestChatTurn_ResumeAndCancelAreScoped(t *testing.T) {
+	store := newTestTaskStore(t)
+	runner := newGatedRunner()
+	a := newTurnServer(t, runner, store)
+	t.Cleanup(func() { close(runner.release) })
+
+	res := postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"})
+	taskID := readFramesUntil(t, res, "text_delta")[0].TaskID
+
+	cases := []struct {
+		name, token, contextID, projectID string
+		want                              int
+	}{
+		{"other conversation", goodToken, "c2", project, http.StatusNotFound},
+		{"other project the caller can use", wrongToken, "c1", "other-project", http.StatusNotFound},
+		{"project the caller cannot use", wrongToken, "c1", project, http.StatusForbidden},
+		{"unknown task", goodToken, "c1", project, http.StatusNotFound},
+	}
+	for _, tc := range cases {
+		id := taskID
+		if tc.name == "unknown task" {
+			id = "nope"
+		}
+		for _, m := range []struct{ method, suffix string }{{http.MethodGet, ""}, {http.MethodPost, "/cancel"}} {
+			r := turnRequest(t, m.method, a.srv, tc.token, tc.contextID, id, m.suffix, url.Values{"projectId": {tc.projectID}})
+			r.Body.Close()
+			if r.StatusCode != tc.want {
+				t.Errorf("%s %s%s: status = %d, want %d", tc.name, m.method, m.suffix, r.StatusCode, tc.want)
+			}
+		}
+	}
+}
+
+// Cancel stops a running turn on the replica that runs it: the stream ends
+// on a canceled done frame (the agent stores that turn as interrupted) and the
+// task is recorded canceled. A second cancel is a conflict.
+func TestChatTurn_CancelInterrupts(t *testing.T) {
+	store := newTestTaskStore(t)
+	runner := newGatedRunner()
+	a := newTurnServer(t, runner, store)
+
+	res := postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"})
+	frames := readFramesUntil(t, res, "text_delta")
+	taskID := frames[0].TaskID
+	resume := turnRequest(t, http.MethodGet, a.srv, goodToken, "c1", taskID, "", url.Values{"after": {"2"}})
+
+	cancel := turnRequest(t, http.MethodPost, a.srv, goodToken, "c1", taskID, "/cancel", nil)
+	cancel.Body.Close()
+	if cancel.StatusCode != http.StatusAccepted {
+		t.Fatalf("cancel status = %d, want 202", cancel.StatusCode)
+	}
+	if r := runner.waitEnded(t); r.State != assistanta2a.RunCanceled {
+		t.Fatalf("turn ended %s, want canceled", r.State)
+	}
+	rest := readChatFrames(t, resume)
+	if len(rest) != 1 || rest[0].Type != "done" || rest[0].State != "canceled" {
+		t.Fatalf("frames after cancel = %+v, want one canceled done frame", rest)
+	}
+	waitTaskState(t, store, taskID, a2a.TaskStateCanceled)
+
+	again := turnRequest(t, http.MethodPost, a.srv, goodToken, "c1", taskID, "/cancel", nil)
+	again.Body.Close()
+	if again.StatusCode != http.StatusConflict {
+		t.Fatalf("second cancel status = %d, want 409", again.StatusCode)
+	}
+}
+
+// A cancel that lands on another replica reaches the turn through the task
+// store.
+func TestChatTurn_CancelFromAnotherReplica(t *testing.T) {
+	shortTurnTimers(t)
+	store := newTestTaskStore(t)
+	runner := newGatedRunner()
+	a := newTurnServer(t, runner, store)
+	b := newTurnServer(t, nil, store)
+
+	res := postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"})
+	defer res.Body.Close()
+	taskID := readFramesUntil(t, res, "text_delta")[0].TaskID
+	waitTaskState(t, store, taskID, a2a.TaskStateWorking)
+
+	cancel := turnRequest(t, http.MethodPost, b.srv, goodToken, "c1", taskID, "/cancel", nil)
+	cancel.Body.Close()
+	if cancel.StatusCode != http.StatusAccepted {
+		t.Fatalf("cancel status = %d, want 202", cancel.StatusCode)
+	}
+	if r := runner.waitEnded(t); r.State != assistanta2a.RunCanceled {
+		t.Fatalf("turn ended %s, want canceled", r.State)
+	}
+	waitTaskState(t, store, taskID, a2a.TaskStateCanceled)
+}
+
+// failingRunner fails with the given reason.
+type failingRunner struct{ reason string }
+
+func (f failingRunner) Run(context.Context, assistanta2a.RunRequest, assistanta2a.RunSink) assistanta2a.RunResult {
+	return assistanta2a.RunResult{State: assistanta2a.RunFailed, Error: "it broke", Reason: f.reason}
+}
+
+// A failed turn's done frame carries its reason code, internal when the run
+// gave none, and so does the done frame a reconnect reads from the task store.
+func TestChatTurn_DoneFrameCarriesReason(t *testing.T) {
+	shortTurnTimers(t)
+	for _, tc := range []struct{ given, want string }{
+		{"model_unavailable", "model_unavailable"},
+		{"limit_exceeded", "limit_exceeded"},
+		{"", "internal"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			store := newTestTaskStore(t)
+			a := newTurnServer(t, failingRunner{reason: tc.given}, store)
+			b := newTurnServer(t, nil, store)
+
+			frames := readChatFrames(t, postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"}))
+			last := frames[len(frames)-1]
+			if last.Type != "done" || last.State != "failed" || last.Error != "it broke" || last.Reason != tc.want {
+				t.Fatalf("done frame = %+v, want failed with reason %q", last, tc.want)
+			}
+			waitTaskState(t, store, frames[0].TaskID, a2a.TaskStateFailed)
+			stored := readChatFrames(t, turnRequest(t, http.MethodGet, b.srv, goodToken, "c1", frames[0].TaskID, "", nil))
+			if got := stored[len(stored)-1]; got.State != "failed" || got.Reason != tc.want || got.Error != "it broke" {
+				t.Fatalf("done frame from the store = %+v, want reason %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// panickingRunner streams a delta, then panics.
+type panickingRunner struct{}
+
+func (panickingRunner) Run(_ context.Context, _ assistanta2a.RunRequest, sink assistanta2a.RunSink) assistanta2a.RunResult {
+	sink.OnTextDelta("partial")
+	panic("tool exploded")
+}
+
+// A turn that panics ends as a failed turn with reason internal, is recorded
+// as failed, and leaves the server serving.
+func TestChatTurn_PanicFailsTheTurn(t *testing.T) {
+	shortTurnTimers(t)
+	store := newTestTaskStore(t)
+	a := newTurnServer(t, panickingRunner{}, store)
+
+	frames := readChatFrames(t, postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"}))
+	last := frames[len(frames)-1]
+	if last.Type != "done" || last.State != "failed" || last.Reason != "internal" || last.Error != "Agent run failed" {
+		t.Fatalf("frames = %+v, want a failed done frame with reason internal", frames)
+	}
+	if strings.Contains(last.Error, "tool exploded") {
+		t.Fatalf("done frame leaks the panic value: %+v", last)
+	}
+	waitTaskState(t, store, frames[0].TaskID, a2a.TaskStateFailed)
+
+	resume := readChatFrames(t, turnRequest(t, http.MethodGet, a.srv, goodToken, "c1", frames[0].TaskID, "", nil))
+	if got := resume[len(resume)-1]; got.State != "failed" || got.Reason != "internal" {
+		t.Fatalf("resumed frames = %+v, want the failed done frame", resume)
+	}
+
+	again := readChatFrames(t, postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "again"}))
+	if got := again[len(again)-1]; got.Type != "done" || got.State != "failed" {
+		t.Fatalf("second turn frames = %+v, want the server still serving", again)
+	}
+}
+
+// Shutdown waits for a running turn; once the grace period is gone it
+// cancels the turn, which still ends and records itself.
+func TestChatTurns_DrainWaitsThenCancels(t *testing.T) {
+	store := newTestTaskStore(t)
+	runner := newGatedRunner()
+	a := newTurnServer(t, runner, store)
+
+	res := postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"})
+	taskID := readFramesUntil(t, res, "text_delta")[0].TaskID
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	a.turns.Drain(ctx)
+	if waited := time.Since(start); waited < 50*time.Millisecond {
+		t.Fatalf("Drain returned after %s, before the grace period", waited)
+	}
+	if r := runner.waitEnded(t); r.State != assistanta2a.RunCanceled {
+		t.Fatalf("turn ended %s, want canceled by the drain", r.State)
+	}
+	waitTaskState(t, store, taskID, a2a.TaskStateCanceled)
+}
+
+// Shutting the HTTP server down with a client still watching a long turn
+// returns promptly instead of waiting on that stream until the deadline, and
+// the drain that follows cancels the turn so it still records its end. This
+// is the order boot runs them in.
+func TestChatTurns_ShutdownWithAnAttachedClient(t *testing.T) {
+	store := newTestTaskStore(t)
+	runner := newGatedRunner()
+	authn, authz := testAuth()
+	turns := NewChatTurns()
+	ts := httptest.NewUnstartedServer(New(Deps{
+		Config: testConfig(t), Logger: logger.Silent(),
+		Authenticator: authn, Authorizer: authz, Runner: runner,
+		TaskStore: store, ChatTurns: turns,
+	}))
+	turns.AttachTo(ts.Config)
+	ts.Start()
+	t.Cleanup(ts.Close)
+
+	res := postChatStream(t, ts, goodToken, "c1", project, map[string]any{"text": "hi"})
+	defer res.Body.Close()
+	first := readFramesUntilOpen(t, res, "text_delta") // the client stays attached
+	taskID := first[0].TaskID
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := ts.Config.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown = %v after %s, want it to end the attached stream and return", err, time.Since(start))
+	}
+
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelDrain()
+	turns.Drain(drainCtx)
+	if r := runner.waitEnded(t); r.State != assistanta2a.RunCanceled {
+		t.Fatalf("turn ended %s, want canceled by the drain", r.State)
+	}
+	waitTaskState(t, store, taskID, a2a.TaskStateCanceled)
+}
+
+// readFramesUntilOpen is readFramesUntil without closing the body.
+func readFramesUntilOpen(t *testing.T, res *http.Response, stop string) []chatFrame {
+	t.Helper()
+	body := res.Body
+	res.Body = nopReadCloser{body}
+	return readFramesUntil(t, res, stop)
+}
+
+type nopReadCloser struct{ io.Reader }
+
+func (nopReadCloser) Close() error { return nil }

@@ -134,6 +134,8 @@ func run() error {
 	if durableTasks != nil {
 		deps.TaskStore = durableTasks
 	}
+	chatTurns := server.NewChatTurns()
+	deps.ChatTurns = chatTurns
 	app := server.New(deps)
 
 	addr := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
@@ -146,6 +148,7 @@ func run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 	}
+	chatTurns.AttachTo(srv)
 
 	log.Info("server.listening",
 		"addr", addr,
@@ -181,8 +184,15 @@ func run() error {
 		// in-flight, so they finish (or are cut at the deadline) here.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			return fmt.Errorf("graceful shutdown failed: %w", err)
+		shutdownErr := srv.Shutdown(shutdownCtx)
+		// Portal chat turns run detached from their requests, so the drain
+		// above does not wait for them (and AttachTo ended the streams
+		// watching them). Give them the rest of the grace period; past it
+		// they are canceled and record their end as interrupted. This runs
+		// even when Shutdown failed, so no turn is left unrecorded.
+		chatTurns.Drain(shutdownCtx)
+		if shutdownErr != nil {
+			return fmt.Errorf("graceful shutdown failed: %w", shutdownErr)
 		}
 		log.Info("server.shutdown.done")
 		return nil
