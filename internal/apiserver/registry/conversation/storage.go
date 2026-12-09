@@ -126,8 +126,8 @@ func (r *ConversationREST) Get(ctx context.Context, name string, _ *metav1.GetOp
 // The listing pages with the standard limit and continue options. A page
 // holds at most limit rows, 100 when limit is unset and 1000 at most (see
 // maxListLimit), and metadata.continue is set exactly when more rows follow
-// it (see continueToken). A client that
-// ignores continue gets the same first 100 rows it always did.
+// it (see continueToken). A client that ignores continue gets the same first
+// 100 rows it always did.
 //
 // A namespace that is not the caller's project lists empty rather than
 // Forbidden, unlike every per-object verb. Kubernetes' namespace controller,
