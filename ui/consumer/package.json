@@ -76,10 +76,10 @@
   },
   "overrides": {
     "@module-federation/dts-plugin": {
-      "undici": "^7.30.2"
+      "undici": "^7.30.5"
     },
     "monaco-editor": {
-      "dompurify": "^3.5.0"
+      "dompurify": "^3.5.1"
     }
   }
 }
