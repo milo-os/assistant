@@ -500,6 +500,42 @@ func TestChatTurn_DoneFrameCarriesReason(t *testing.T) {
 	}
 }
 
+// panickingRunner streams a delta, then panics.
+type panickingRunner struct{}
+
+func (panickingRunner) Run(_ context.Context, _ assistanta2a.RunRequest, sink assistanta2a.RunSink) assistanta2a.RunResult {
+	sink.OnTextDelta("partial")
+	panic("tool exploded")
+}
+
+// A turn that panics ends as a failed turn with reason internal, is recorded
+// as failed, and leaves the server serving.
+func TestChatTurn_PanicFailsTheTurn(t *testing.T) {
+	shortTurnTimers(t)
+	store := newTestTaskStore(t)
+	a := newTurnServer(t, panickingRunner{}, store)
+
+	frames := readChatFrames(t, postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"}))
+	last := frames[len(frames)-1]
+	if last.Type != "done" || last.State != "failed" || last.Reason != "internal" || last.Error != "Agent run failed" {
+		t.Fatalf("frames = %+v, want a failed done frame with reason internal", frames)
+	}
+	if strings.Contains(last.Error, "tool exploded") {
+		t.Fatalf("done frame leaks the panic value: %+v", last)
+	}
+	waitTaskState(t, store, frames[0].TaskID, a2a.TaskStateFailed)
+
+	resume := readChatFrames(t, turnRequest(t, http.MethodGet, a.srv, goodToken, "c1", frames[0].TaskID, "", nil))
+	if got := resume[len(resume)-1]; got.State != "failed" || got.Reason != "internal" {
+		t.Fatalf("resumed frames = %+v, want the failed done frame", resume)
+	}
+
+	again := readChatFrames(t, postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "again"}))
+	if got := again[len(again)-1]; got.Type != "done" || got.State != "failed" {
+		t.Fatalf("second turn frames = %+v, want the server still serving", again)
+	}
+}
+
 // Shutdown waits for a running turn; once the grace period is gone it
 // cancels the turn, which still ends and records itself.
 func TestChatTurns_DrainWaitsThenCancels(t *testing.T) {

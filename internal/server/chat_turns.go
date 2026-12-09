@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"time"
@@ -211,7 +213,7 @@ func (c *ChatTurns) start(ctx context.Context, s chatTurnStart) *chatTurn {
 			go watchForCancel(runCtx, s.store, t, c.cancelPoll, s.logger)
 		}
 
-		result := s.runner.Run(runCtx, s.req, &chatStreamSink{turn: t})
+		result := runChatTurn(runCtx, s, t)
 		if result.State == assistanta2a.RunFailed {
 			s.logger.Error("http.chatstream.failed", "taskId", t.id, "contextId", t.contextID,
 				"projectName", t.project, "error", result.Error, "reason", result.Reason)
@@ -228,6 +230,24 @@ func (c *ChatTurns) start(ctx context.Context, s chatTurnStart) *chatTurn {
 		})
 	}()
 	return t
+}
+
+// runChatTurn runs the agent for t. The turn has its own goroutine, so a
+// panic in the agent, a tool or the stream sink would otherwise crash the
+// server rather than one request. It is logged with its stack and becomes a
+// failed run with reason internal, so the turn still ends, is recorded as
+// failed and sends its done frame.
+func runChatTurn(ctx context.Context, s chatTurnStart, t *chatTurn) (result assistanta2a.RunResult) {
+	defer func() {
+		if p := recover(); p != nil {
+			s.logger.Error("http.chatstream.panic", "taskId", t.id, "contextId", t.contextID,
+				"projectName", t.project, "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+			result = assistanta2a.RunResult{
+				State: assistanta2a.RunFailed, Error: "Agent run failed", Reason: "internal",
+			}
+		}
+	}()
+	return s.runner.Run(ctx, s.req, &chatStreamSink{turn: t})
 }
 
 // doneFrame is the wire shape of a turn's end:
