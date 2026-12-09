@@ -1,6 +1,8 @@
 package v1alpha1
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,5 +117,39 @@ func TestConversationFieldLabelAdmitsSpecArchived(t *testing.T) {
 	}
 	if _, _, err := scheme.ConvertFieldLabel(gvk, "status.title", "x"); err == nil {
 		t.Fatal("status.title should not be a known field selector")
+	}
+}
+
+// A message's turn status must survive conversion both ways, and a message
+// with no status (one written by an older server) must still serialize the
+// way it did before the field existed.
+func TestConversationMessagesConversionRoundTripsStatus(t *testing.T) {
+	want := ConversationMessages{
+		ObjectMeta: metav1.ObjectMeta{Name: "ctx-1", Namespace: "demo"},
+		Items: []ConversationMessage{
+			{Seq: 1, Role: "user", Content: "q", Status: "interrupted"},
+			{Seq: 2, Role: "assistant", Content: "partial", Status: "interrupted"},
+		},
+	}
+	var internal assistant.ConversationMessages
+	if err := convert_v1alpha1_ConversationMessages_To_assistant(&want, &internal); err != nil {
+		t.Fatal(err)
+	}
+	var got ConversationMessages
+	if err := convert_assistant_ConversationMessages_To_v1alpha1(&internal, &got); err != nil {
+		t.Fatal(err)
+	}
+	for i := range want.Items {
+		if got.Items[i].Status != want.Items[i].Status {
+			t.Fatalf("item %d status = %q, want %q", i, got.Items[i].Status, want.Items[i].Status)
+		}
+	}
+
+	raw, err := json.Marshal(ConversationMessage{Seq: 1, Role: "user", Content: "q"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "status") {
+		t.Fatalf("message without a status serialized %s, want no status key", raw)
 	}
 }

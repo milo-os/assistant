@@ -71,9 +71,12 @@ type ConversationMessages struct {
 
 // ConversationMessage is a single stored message in a conversation.
 type ConversationMessage struct {
-	Seq       int64
-	Role      string
-	Content   string
+	Seq     int64
+	Role    string
+	Content string
+	// Status is how the turn this message belongs to ended: completed,
+	// interrupted or failed.
+	Status    string
 	CreatedAt metav1.Time
 }
 

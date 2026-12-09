@@ -100,6 +100,13 @@ var schema = []string{
 	// for the conversations that are never archived.
 	`CREATE INDEX IF NOT EXISTS conversations_archived_by_project_activity
 		ON conversations (project_name, last_active_at DESC) WHERE archived_at IS NOT NULL`,
+	// How the turn a message belongs to ended (see [TurnStatus]). Both rows
+	// of a turn carry it, so either row answers for the turn. Rows that
+	// predate it were only ever written for completed turns, which is the
+	// default. A later per-turn reason code belongs beside it as its own
+	// nullable column, not folded into this one.
+	`ALTER TABLE messages ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'completed'
+		CHECK (status IN ('completed', 'interrupted', 'failed'))`,
 }
 
 // Conversation is the stored metadata of one conversation, for per-project
@@ -268,9 +275,10 @@ func (s *PostgresStore) Close() { s.pool.Close() }
 // apiserver's readyz check.
 func (s *PostgresStore) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
-// Turns implements [Store]: the conversation's newest turns (bounded by
-// DefaultMaxRecentTurns), oldest first, reconstructed from the message rows
-// by seq arithmetic. An incomplete pair at the window's old edge is dropped.
+// Turns implements [Store]: the conversation's newest replayable turns
+// (bounded by DefaultMaxRecentTurns), oldest first, reconstructed from the
+// message rows by seq arithmetic. An incomplete pair at the window's old edge
+// is dropped.
 func (s *PostgresStore) Turns(ctx context.Context, projectName, contextID string) ([]Turn, error) {
 	w, err := s.Window(ctx, projectName, contextID)
 	return w.Turns, err
@@ -292,9 +300,11 @@ func (s *PostgresStore) Window(ctx context.Context, projectName, contextID strin
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return Window{}, fmt.Errorf("conversation store: load compaction count: %w", err)
 	}
+	// Only completed rows are read, so a run of interrupted or failed turns
+	// does not use up the maxRecentTurns budget and shrink what is replayed.
 	rows, err := s.pool.Query(ctx,
-		`SELECT seq, role, content FROM messages
-		 WHERE project_name = $1 AND context_id = $2
+		`SELECT seq, role, content, status FROM messages
+		 WHERE project_name = $1 AND context_id = $2 AND status = 'completed'
 		 ORDER BY seq DESC LIMIT $3`,
 		projectName, contextID, s.maxRecentTurns*2)
 	if err != nil {
@@ -306,16 +316,16 @@ func (s *PostgresStore) Window(ctx context.Context, projectName, contextID strin
 	var order []int64
 	for rows.Next() {
 		var (
-			seq           int64
-			role, content string
+			seq                   int64
+			role, content, status string
 		)
-		if err := rows.Scan(&seq, &role, &content); err != nil {
+		if err := rows.Scan(&seq, &role, &content, &status); err != nil {
 			return Window{}, fmt.Errorf("conversation store: scan message: %w", err)
 		}
 		turnNo := (seq + 1) / 2
 		t, seen := byTurn[turnNo]
 		if !seen {
-			t = &Turn{}
+			t = &Turn{Status: TurnStatus(status)}
 			byTurn[turnNo] = t
 			order = append(order, turnNo)
 		}
@@ -329,14 +339,15 @@ func (s *PostgresStore) Window(ctx context.Context, projectName, contextID strin
 		return Window{}, fmt.Errorf("conversation store: load turns: %w", err)
 	}
 
-	// order is newest-first; emit oldest-first, skipping a turn with no text.
-	// A skipped turn leaves a gap in Positions, which is why they are
-	// returned rather than left to be derived from Head.
+	// order is newest-first; emit oldest-first, skipping a turn that is not
+	// replayable or has no text. A skipped turn leaves a gap in Positions,
+	// which is why they are returned rather than left to be derived from
+	// Head.
 	turns := make([]Turn, 0, len(order))
 	positions := make([]int64, 0, len(order))
 	for i := len(order) - 1; i >= 0; i-- {
 		t := byTurn[order[i]]
-		if t.UserText == "" && t.AssistantText == "" {
+		if !t.Replayable() || (t.UserText == "" && t.AssistantText == "") {
 			continue
 		}
 		turns = append(turns, *t)
@@ -390,7 +401,7 @@ func (s *PostgresStore) Messages(ctx context.Context, projectName, contextID str
 	ctx, cancel := context.WithTimeout(ctx, dbOpTimeout)
 	defer cancel()
 	rows, err := s.pool.Query(ctx,
-		`SELECT seq, role, content, created_at FROM messages
+		`SELECT seq, role, content, status, created_at FROM messages
 		 WHERE project_name = $1 AND context_id = $2
 		 ORDER BY seq ASC`,
 		projectName, contextID)
@@ -401,17 +412,18 @@ func (s *PostgresStore) Messages(ctx context.Context, projectName, contextID str
 
 	type rawRow struct {
 		role, content string
+		status        TurnStatus
 		createdAt     time.Time
 	}
 	byTurn := map[int64][2]*rawRow{} // turn number (1-based) -> [user, assistant]
 	var order []int64
 	for rows.Next() {
 		var (
-			seq  int64
-			r, c string
-			ts   time.Time
+			seq     int64
+			r, c, z string
+			ts      time.Time
 		)
-		if err := rows.Scan(&seq, &r, &c, &ts); err != nil {
+		if err := rows.Scan(&seq, &r, &c, &z, &ts); err != nil {
 			return nil, fmt.Errorf("conversation store: scan message: %w", err)
 		}
 		turnNo := (seq + 1) / 2
@@ -419,7 +431,7 @@ func (s *PostgresStore) Messages(ctx context.Context, projectName, contextID str
 		if !seen {
 			order = append(order, turnNo)
 		}
-		row := &rawRow{role: r, content: c, createdAt: ts}
+		row := &rawRow{role: r, content: c, status: TurnStatus(z), createdAt: ts}
 		if seq%2 == 1 {
 			pair[0] = row
 		} else {
@@ -438,23 +450,24 @@ func (s *PostgresStore) Messages(ctx context.Context, projectName, contextID str
 		user, assistant := pair[0], pair[1]
 		if user != nil && user.content == summaryUserMarker && assistant != nil {
 			outSeq++
-			out = append(out, Message{Seq: outSeq, Role: "summary", Content: assistant.content, CreatedAt: assistant.createdAt})
+			out = append(out, Message{Seq: outSeq, Role: "summary", Content: assistant.content, Status: TurnCompleted, CreatedAt: assistant.createdAt})
 			continue
 		}
 		if user != nil {
 			outSeq++
-			out = append(out, Message{Seq: outSeq, Role: user.role, Content: user.content, CreatedAt: user.createdAt})
+			out = append(out, Message{Seq: outSeq, Role: user.role, Content: user.content, Status: user.status, CreatedAt: user.createdAt})
 		}
 		if assistant != nil {
 			outSeq++
-			out = append(out, Message{Seq: outSeq, Role: assistant.role, Content: assistant.content, CreatedAt: assistant.createdAt})
+			out = append(out, Message{Seq: outSeq, Role: assistant.role, Content: assistant.content, Status: assistant.status, CreatedAt: assistant.createdAt})
 		}
 	}
 	return out, nil
 }
 
 // Append implements [Store]: one transaction that bumps the conversation's
-// turn count (creating it if new) and inserts the turn's two message rows.
+// turn count (creating it if new) and inserts the turn's two message rows,
+// both carrying the turn's status.
 // The RETURNING-ed turn count assigns seq, so concurrent appenders serialize
 // on the conversation row and never collide. Over-long turn text is truncated
 // to MaxStoredContentLen and the conversation is pruned to maxTurns, both in
@@ -462,9 +475,12 @@ func (s *PostgresStore) Messages(ctx context.Context, projectName, contextID str
 // The upsert also clears archived_at: a new turn in an archived conversation
 // is the user taking it back out of the archive (see [Archiver]).
 func (s *PostgresStore) Append(ctx context.Context, projectName, contextID string, turn Turn) error {
+	turn, err := normalizeTurn(turn)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, dbOpTimeout)
 	defer cancel()
-	turn = clampTurn(turn)
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("conversation store: begin append: %w", err)
@@ -484,9 +500,9 @@ func (s *PostgresStore) Append(ctx context.Context, projectName, contextID strin
 	}
 
 	_, err = tx.Exec(ctx,
-		`INSERT INTO messages (project_name, context_id, seq, role, content)
-		 VALUES ($1, $2, $3, 'user', $4), ($1, $2, $5, 'assistant', $6)`,
-		projectName, contextID, 2*turnNo-1, turn.UserText, 2*turnNo, turn.AssistantText)
+		`INSERT INTO messages (project_name, context_id, seq, role, content, status)
+		 VALUES ($1, $2, $3, 'user', $4, $7), ($1, $2, $5, 'assistant', $6, $7)`,
+		projectName, contextID, 2*turnNo-1, turn.UserText, 2*turnNo, turn.AssistantText, string(turn.Status))
 	if err != nil {
 		return fmt.Errorf("conversation store: insert messages: %w", err)
 	}

@@ -18,6 +18,7 @@ func toAssistantMessages(in []ConversationMessage) []assistant.ConversationMessa
 			Seq:       in[i].Seq,
 			Role:      in[i].Role,
 			Content:   in[i].Content,
+			Status:    in[i].Status,
 			CreatedAt: in[i].CreatedAt,
 		}
 	}
@@ -34,6 +35,7 @@ func toV1Messages(in []assistant.ConversationMessage) []ConversationMessage {
 			Seq:       in[i].Seq,
 			Role:      in[i].Role,
 			Content:   in[i].Content,
+			Status:    in[i].Status,
 			CreatedAt: in[i].CreatedAt,
 		}
 	}

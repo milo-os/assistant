@@ -307,8 +307,10 @@ func TestMessagesGet(t *testing.T) {
 		convs: map[string][]history.Conversation{"demo": {{ProjectName: "demo", ContextID: "ctx-1"}}},
 		msgs: map[string][]history.Message{
 			"demo|ctx-1": {
-				{Seq: 1, Role: "user", Content: "hi", CreatedAt: now},
-				{Seq: 2, Role: "assistant", Content: "hello", CreatedAt: now},
+				{Seq: 1, Role: "user", Content: "hi", Status: history.TurnCompleted, CreatedAt: now},
+				{Seq: 2, Role: "assistant", Content: "hello", Status: history.TurnCompleted, CreatedAt: now},
+				{Seq: 3, Role: "user", Content: "and then?", Status: history.TurnInterrupted, CreatedAt: now},
+				{Seq: 4, Role: "assistant", Content: "half", Status: history.TurnInterrupted, CreatedAt: now},
 			},
 		},
 	}
@@ -322,8 +324,15 @@ func TestMessagesGet(t *testing.T) {
 	if msgs.Name != "ctx-1" || msgs.Namespace != "demo" {
 		t.Errorf("meta = %q/%q", msgs.Namespace, msgs.Name)
 	}
-	if len(msgs.Items) != 2 || msgs.Items[0].Role != "user" || msgs.Items[1].Content != "hello" {
+	if len(msgs.Items) != 4 || msgs.Items[0].Role != "user" || msgs.Items[1].Content != "hello" {
 		t.Fatalf("items = %+v", msgs.Items)
+	}
+	// Each message carries its turn's status, so a client can mark an
+	// interrupted reply instead of showing it as a finished answer.
+	for i, want := range []string{"completed", "completed", "interrupted", "interrupted"} {
+		if msgs.Items[i].Status != want {
+			t.Fatalf("items[%d].Status = %q, want %q", i, msgs.Items[i].Status, want)
+		}
 	}
 }
 

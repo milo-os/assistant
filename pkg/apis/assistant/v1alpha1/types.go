@@ -97,8 +97,17 @@ type ConversationMessages struct {
 type ConversationMessage struct {
 	Seq int64 `json:"seq"`
 	// +kubebuilder:validation:Enum=user;assistant
-	Role      string      `json:"role"`
-	Content   string      `json:"content"`
+	Role    string `json:"role"`
+	Content string `json:"content"`
+	// Status is how the turn this message belongs to ended. A completed turn
+	// was answered in full. An interrupted one was stopped, lost its
+	// connection or ran out of time, and a failed one ended in an error or
+	// with no answer; for both, content holds whatever partial answer was
+	// produced. Clients that predate this field read every message as
+	// completed.
+	// +kubebuilder:validation:Enum=completed;interrupted;failed
+	// +optional
+	Status    string      `json:"status,omitempty"`
 	CreatedAt metav1.Time `json:"createdAt"`
 }
 

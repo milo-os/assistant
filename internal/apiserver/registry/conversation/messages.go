@@ -65,6 +65,7 @@ func (r *MessagesREST) Get(ctx context.Context, name string, _ *metav1.GetOption
 			Seq:       m.Seq,
 			Role:      m.Role,
 			Content:   m.Content,
+			Status:    string(m.Status),
 			CreatedAt: metav1.NewTime(m.CreatedAt),
 		})
 	}
