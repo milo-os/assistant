@@ -53,6 +53,10 @@ type RunResult struct {
 	Text string
 	// Error is a human-readable failure message when State is [RunFailed].
 	Error string
+	// Reason is the failure's code when State is [RunFailed]: one of
+	// unauthenticated, not_entitled, wrong_project, model_unavailable,
+	// limit_exceeded or internal. Empty otherwise.
+	Reason string
 }
 
 // ToolActivity is one tool invocation as the client should see it: enough to

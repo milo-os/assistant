@@ -433,9 +433,10 @@ func (r conversationRunner) Run(ctx context.Context, req assistanta2a.RunRequest
 
 	res := stream.Result()
 	return assistanta2a.RunResult{
-		State: assistanta2a.RunState(res.State),
-		Text:  res.Text,
-		Error: res.Error,
+		State:  assistanta2a.RunState(res.State),
+		Text:   res.Text,
+		Error:  res.Error,
+		Reason: string(res.Reason),
 	}
 }
 

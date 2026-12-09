@@ -349,9 +349,12 @@ type UsageSummary struct {
 // Result is the terminal outcome of a run, available from [Stream.Result]
 // after the stream reaches io.EOF.
 type Result struct {
-	State       State
-	Text        string
-	Error       string
+	State State
+	Text  string
+	Error string
+	// Reason says why a failed turn failed (see [Reason]). Empty when the
+	// turn completed or was canceled.
+	Reason      Reason
 	Usage       UsageSummary
 	UsageEvents []usage.Event
 }
@@ -549,6 +552,7 @@ func (c *Conversation) failedStream(ctx context.Context, params Params, msg stri
 		invMu:       &sync.Mutex{},
 		state:       StateFailed,
 		errMsg:      msg,
+		reason:      ReasonInternal,
 	}
 }
 
@@ -912,10 +916,15 @@ type Stream struct {
 	applyCalls map[string]string
 	// pending holds events produced alongside the one Recv just returned
 	// (a plan after its tool result), returned by the next Recv calls.
-	pending   []Event
-	total     agentcore.Usage
-	state     State
-	errMsg    string
+	pending []Event
+	total   agentcore.Usage
+	state   State
+	errMsg  string
+	// reason classifies a failed turn (see [Reason]); finish is the reason
+	// the run's last finish part gave, so an empty answer at the step limit
+	// reads as a limit rather than a bug.
+	reason    Reason
+	finish    agentcore.FinishReason
 	result    *Result
 	finalized bool
 }
@@ -937,6 +946,7 @@ func (s *Stream) Recv() (Event, error) {
 				// EOF without one is a broken run, not a finished answer.
 				s.state = StateFailed
 				s.errMsg = errStreamTruncated
+				s.reason = ReasonInternal
 			}
 			s.finalize()
 			return Event{}, io.EOF
@@ -944,6 +954,7 @@ func (s *Stream) Recv() (Event, error) {
 		if err != nil {
 			s.state = StateFailed
 			s.errMsg = err.Error()
+			s.reason = reasonOf(err)
 			s.finalize()
 			return Event{}, io.EOF
 		}
@@ -996,6 +1007,7 @@ func (s *Stream) Recv() (Event, error) {
 		case agentcore.StreamPartFinish:
 			s.total = part.TotalUsage
 			s.state = stateFromReason(part.FinishReason)
+			s.finish = part.FinishReason
 		case agentcore.StreamPartError:
 			// A failed or canceled run still carries the usage of the steps
 			// that completed before it broke, so those inferences are metered
@@ -1006,6 +1018,7 @@ func (s *Stream) Recv() (Event, error) {
 				s.state = StateCanceled
 			} else {
 				s.state = StateFailed
+				s.reason = reasonOf(part.Err)
 			}
 			if part.Err != nil {
 				s.errMsg = part.Err.Error()
@@ -1020,7 +1033,7 @@ func (s *Stream) Recv() (Event, error) {
 // returned io.EOF.
 func (s *Stream) Result() Result {
 	if s.result == nil {
-		return Result{State: s.state, Text: s.text.String(), Error: s.errMsg}
+		return Result{State: s.state, Text: s.text.String(), Error: s.errMsg, Reason: s.reason}
 	}
 	return *s.result
 }
@@ -1057,6 +1070,10 @@ func (s *Stream) finalize() {
 	if s.state == StateCompleted && strings.TrimSpace(s.answer()) == "" {
 		s.state = StateFailed
 		s.errMsg = errEmptyAnswer
+		s.reason = ReasonInternal
+		if s.finish == agentcore.FinishStepLimit {
+			s.reason = ReasonLimitExceeded
+		}
 	}
 
 	// Release the per-turn deadline timer now that the run is done. Metering
@@ -1087,6 +1104,7 @@ func (s *Stream) finalize() {
 		State:       s.state,
 		Text:        s.text.String(),
 		Error:       s.errMsg,
+		Reason:      s.reason,
 		UsageEvents: events,
 		Usage: UsageSummary{
 			InputTokens:              s.total.Input,
