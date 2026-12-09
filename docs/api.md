@@ -39,6 +39,8 @@ curl -s localhost:7820/a2a \
 | `GET` | `/.well-known/agent-card.json` | none | A2A v1.0 agent card — generic, no project detail (also at `/.well-known/agent.json`) |
 | `POST` | `/a2a` | bearer | JSON-RPC 2.0 endpoint |
 | `POST` | `/chat/conversations/{contextId}/sendmessage?projectId=` | bearer | One turn as a flat SSE stream; what the portal's assistant plugin uses |
+| `GET` | `/chat/conversations/{contextId}/turns/{taskId}?projectId=&after=` | bearer | Reconnect to a turn's stream |
+| `POST` | `/chat/conversations/{contextId}/turns/{taskId}/cancel?projectId=` | bearer | Stop a running turn |
 
 ### JSON-RPC methods (`POST /a2a`)
 
@@ -146,13 +148,14 @@ Each SSE frame is one JSON object on a `data:` line:
 
 | `type` | Fields | When |
 | --- | --- | --- |
+| `turn` | `taskId`, `contextId` | Always first. `taskId` is what a client reconnects to or cancels |
 | `text_delta` | `text` | A chunk of the answer |
 | `tool_start` | `id`, `name`, `summary` | The model called a tool |
 | `tool_finish` | `id`, `name`, `ok`, `elapsedMs` | That call finished |
 | `options` | `id`, `question`, `options[]` (`id`, `label`, `icon`) | A pick-one question; the turn ends on it |
 | `plan` | `id`, `token`, `expiresAt`, `resources[]` (`kind`, `name`, `namespace`, `action`, `summary`, `diff`, `manifest`) | A plan the person can approve; the turn ends on it |
 | `plan_result` | `id`, `ok`, `applied[]`, `error` | How applying a plan went |
-| `done` | `state` (`completed`, `failed` or `canceled`), `text`, `error` | Always last. `text` is the answer's text, on `completed` only; `error` comes on `failed` only |
+| `done` | `state` (`completed`, `failed` or `canceled`), `text`, `error`, `reason` | Always last. `text` is the whole text of the answer, on `completed` only; `error` and `reason` come on `failed` only. History stores a canceled turn as interrupted |
 
 An option's `icon`, a resource's `namespace`, `summary` and `diff`, and a
 `plan_result`'s `error` are left out when empty. So is `text` on `done`, as when
@@ -164,8 +167,37 @@ back as the next message's `text`. Everywhere else the model asks questions
 and shows plans in its answer, and the person approves a plan in words (see
 [Approving a plan](#approving-a-plan)).
 
+`reason` is one of `unauthenticated`, `not_entitled`, `wrong_project`,
+`model_unavailable`, `limit_exceeded` or `internal`, so a client can phrase
+the failure without parsing `error`. Today a turn fails with
+`model_unavailable` (the model is down, overloaded or refused the request),
+`limit_exceeded` (a rate limit, a conversation too long for the model, or the
+step limit) or `internal`. Nothing emits the first three on a `done` frame
+yet. A caller who is signed out, or asks for a project they cannot use, gets
+a `401` or `403` before the stream starts.
+
 A missing `text` or `projectId`, or a malformed `approvePlan` (no token, a
 token over 4096 bytes, no manifests, or more than 20), is a `400`.
+
+#### Reconnecting to a turn, and canceling it
+
+A turn outlives its connection. Closing the stream, a reload or a proxy
+timeout does not stop the turn: it runs to the end, is saved to history, and
+is recorded in the task store. To pick it back up, `GET .../turns/{taskId}`:
+
+- On the replica that ran it, the reconnect replays the stream from the first
+  frame, or from frame index `after` (the number of frames already received,
+  the `turn` frame included), then follows the turn live. Frames are kept for
+  five minutes after the turn ends.
+- Anywhere else, it sends the `turn` frame, waits for the turn to end, and
+  sends the `done` frame. On a completed turn that frame carries the whole answer, so
+  it replaces whatever fragment the client has. A failed or canceled turn's
+  partial answer is in the conversation's messages.
+
+Only `POST .../turns/{taskId}/cancel` stops a turn. It answers `202` and the
+turn ends with a canceled `done` frame; on another replica the cancel lands
+within about two seconds. A turn that already ended is a `409`, and a task
+id from another project or conversation is a `404`.
 
 #### Approving a plan
 
