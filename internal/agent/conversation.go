@@ -1049,10 +1049,12 @@ func (s *Stream) finalize() {
 	}
 	s.finalized = true
 
-	// A run that finished with nothing to show did not answer the user.
+	// A run that finished with nothing to show did not answer the user, and
+	// a reply of only whitespace (a lone newline delta) shows nothing either.
 	// Settle that before anything reports the state, so the metric, the span,
-	// the stored turn and the result all say failed.
-	if s.state == StateCompleted && s.answer() == "" {
+	// the stored turn and the result all say failed. Only the classification
+	// trims: the stored answer keeps the text as streamed.
+	if s.state == StateCompleted && strings.TrimSpace(s.answer()) == "" {
 		s.state = StateFailed
 		s.errMsg = errEmptyAnswer
 	}

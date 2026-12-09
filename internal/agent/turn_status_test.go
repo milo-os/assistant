@@ -295,6 +295,34 @@ func TestEmptyAnswerFailsVisibly(t *testing.T) {
 	})
 }
 
+// TestWhitespaceOnlyAnswerFails: a reply that streams only whitespace (a
+// lone newline) shows the user nothing, so it fails like an empty one. The
+// stored text is kept as streamed, and the turn stays out of replay.
+func TestWhitespaceOnlyAnswerFails(t *testing.T) {
+	forEachHistoryStore(t, func(t *testing.T, store statusStore) {
+		model := &scriptedModel{script: []scriptedReply{textReply("\n"), textReply("real answer")}}
+		conv := New(Deps{Model: model, ModelMode: "mock", Emitter: noopEmitter(), History: store})
+		p := freshParams(t, "whitespace")
+
+		p.UserText = "anything there?"
+		if r := runTurn(t, conv, p); r.State != StateFailed || r.Error != errEmptyAnswer {
+			t.Fatalf("result = %s %q, want failed %q", r.State, r.Error, errEmptyAnswer)
+		}
+		p.UserText = "retry"
+		runTurn(t, conv, p)
+		if got := lastPromptTexts(model); !equalStrings(got, []string{"user:retry"}) {
+			t.Fatalf("follow-up prompt = %v, want only the new question", got)
+		}
+		want := []string{
+			"user:anything there?:failed", "assistant:\n:failed",
+			"user:retry:completed", "assistant:real answer:completed",
+		}
+		if got := messageStatuses(t, store, p); !equalStrings(got, want) {
+			t.Fatalf("messages = %q, want %q", got, want)
+		}
+	})
+}
+
 // TestToolsThenNoAnswerFails is the staging turn in #69 as the user saw it:
 // tool activity, then no reply. Running tools is not an answer, so the turn
 // fails rather than completing blank.
