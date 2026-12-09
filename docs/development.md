@@ -80,6 +80,16 @@ the environment or in a git-ignored `ui/consumer/.env.local`:
 - `ASSISTANT_APISERVER_INSECURE=1`: skip TLS verification for the
   apiserver. `task dev:ui` sets this only for the kind default, whose CA
   is self-signed.
+- `ASSISTANT_TRUSTED_ORIGINS`: extra browser origins, comma-separated,
+  allowed to use the proxied routes, such as a LAN address you open the
+  preview on.
+
+Because the proxy adds a real token, only the preview's own pages may
+use it. A browser request to a proxied route from any other origin,
+including another `localhost` port, gets a 403 before it is forwarded.
+The other routes keep open CORS, so the portal can still load the
+plugin's assets from this server. `npm run preview` serves the built
+bundle with no proxy at all.
 
 Running `npm run dev` in `ui/consumer` without these variables still
 proxies sends to `localhost:1986`, but reads are not proxied and fail.
