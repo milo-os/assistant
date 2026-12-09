@@ -234,10 +234,11 @@ func TestSAR_ConstructorRequiresTarget(t *testing.T) {
 // The default HTTP reviewer POSTs the SAR to the k8s SAR endpoint with the
 // assistant's bearer token, and reads back the decided status (201 Created).
 func TestSAR_HTTPReviewer_Allow(t *testing.T) {
-	var gotPath, gotAuth, gotUser string
+	var gotPath, gotAuth, gotAgent, gotUser string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
+		gotAgent = r.Header.Get("User-Agent")
 		body, _ := io.ReadAll(r.Body)
 		var in SubjectAccessReview
 		_ = json.Unmarshal(body, &in)
@@ -259,6 +260,9 @@ func TestSAR_HTTPReviewer_Allow(t *testing.T) {
 	}
 	if gotAuth != "Bearer svc-token" {
 		t.Errorf("authorization = %q", gotAuth)
+	}
+	if !strings.HasPrefix(gotAgent, "datum-assistant-controller/") {
+		t.Errorf("User-Agent = %q", gotAgent)
 	}
 	if gotUser != "alice" {
 		t.Errorf("SAR user = %q", gotUser)

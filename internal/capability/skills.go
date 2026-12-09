@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/milo-os/assistant/agentcore"
+	"github.com/milo-os/assistant/internal/version"
 )
 
 // Skills composition: providers publish reviewed procedures (see [Skill]);
@@ -181,6 +182,7 @@ func (t *loadSkillTool) fetch(ctx context.Context, source string) (string, error
 	if err != nil {
 		return "", err
 	}
+	req.Header.Set("User-Agent", version.UserAgent(version.Assistant))
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
 		return "", err

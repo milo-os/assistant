@@ -35,6 +35,7 @@ import (
 	"github.com/milo-os/assistant/internal/history"
 	appmetrics "github.com/milo-os/assistant/internal/metrics"
 	"github.com/milo-os/assistant/internal/tracing"
+	"github.com/milo-os/assistant/internal/version"
 	generatedopenapi "github.com/milo-os/assistant/pkg/generated/openapi"
 )
 
@@ -67,8 +68,31 @@ func newServerOptions() *serverOptions {
 	// admission, so both are disabled (their ApplyTo is nil-safe).
 	o.Recommended.Etcd = nil
 	o.Recommended.Admission = nil
+	o.Recommended.Authentication.WithCustomRoundTripper(withUserAgent)
+	o.Recommended.Authorization.WithCustomRoundTripper(withUserAgent)
 	return o
 }
+
+// withUserAgent names this server on its delegated TokenReview and
+// SubjectAccessReview calls. It overwrites rather than defaults, so client-go's
+// transport.NewUserAgentRoundTripper will not do: a custom round tripper sits
+// inside the one that has already stamped client-go's default
+// ("assistant-apiserver/v0.0.0 (linux/amd64) kubernetes/$Format").
+func withUserAgent(rt http.RoundTripper) http.RoundTripper {
+	return userAgentRoundTripper{rt}
+}
+
+type userAgentRoundTripper struct{ rt http.RoundTripper }
+
+func (u userAgentRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.Header.Set("User-Agent", version.UserAgent(version.APIServer))
+	return u.rt.RoundTrip(req)
+}
+
+// WrappedRoundTripper lets client-go reach the transport underneath (idle
+// connection cleanup, request cancellation).
+func (u userAgentRoundTripper) WrappedRoundTripper() http.RoundTripper { return u.rt }
 
 func (o *serverOptions) addFlags(fs *pflag.FlagSet) {
 	o.Recommended.AddFlags(fs)

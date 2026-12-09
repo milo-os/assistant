@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/milo-os/assistant/internal/version"
 )
 
 // httpFetchTimeout bounds a single capability-document fetch. The source is
@@ -69,6 +71,7 @@ func (s *HTTPSource) Documents(ctx context.Context, projectName string) ([]Capab
 		return nil, nil
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", version.UserAgent(version.Assistant))
 
 	resp, err := s.client.Do(req)
 	if err != nil {

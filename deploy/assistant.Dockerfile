@@ -53,9 +53,14 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" \
+# Stamped into every outgoing User-Agent. The publish-docker workflow passes
+# VERSION; .git is not in the build context, so it cannot be derived here.
+ARG VERSION=dev
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath \
+      -ldflags="-s -w -X github.com/milo-os/assistant/internal/version.Version=${VERSION}" \
       -o /out/assistant ./cmd/assistant
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" \
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath \
+      -ldflags="-s -w -X github.com/milo-os/assistant/internal/version.Version=${VERSION}" \
       -o /out/assistant-apiserver ./cmd/assistant-apiserver
 
 # ── Runtime (default): the freshly compiled binary ─────────────────────

@@ -27,7 +27,7 @@ import (
 )
 
 // DefaultClientName is the MCP client name announced during initialization.
-const DefaultClientName = "datum-assistant-service"
+const DefaultClientName = "datum-assistant"
 
 // Options configures a [Connect] call. Endpoint is required.
 type Options struct {
@@ -42,6 +42,9 @@ type Options struct {
 	ClientName string
 	// ClientVersion is the announced client version. Empty uses "0".
 	ClientVersion string
+	// UserAgent is the HTTP User-Agent sent on every request of this session.
+	// Empty leaves Go's default.
+	UserAgent string
 	// Headers are set on every request of this session, but only on requests
 	// to Endpoint's own host, so a redirect off the endpoint cannot carry a
 	// credential meant for it. Which headers an endpoint deserves is
@@ -105,6 +108,16 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 			headers:       maps.Clone(opts.Headers),
 			allowInsecure: opts.AllowInsecureCredentialForwarding,
 		}
+		httpClient = &scoped
+	}
+
+	if opts.UserAgent != "" {
+		next := httpClient.Transport
+		if next == nil {
+			next = http.DefaultTransport
+		}
+		scoped := *httpClient
+		scoped.Transport = &userAgentRoundTripper{next: next, userAgent: opts.UserAgent}
 		httpClient = &scoped
 	}
 
@@ -212,6 +225,20 @@ func (rt *acceptRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		req = req.Clone(req.Context())
 		req.Header.Set("Accept", "application/json, text/event-stream")
 	}
+	return rt.next.RoundTrip(req)
+}
+
+// userAgentRoundTripper sets [Options.UserAgent] on every request, redirect
+// hops included: it names the client, not a credential, so unlike
+// [headerRoundTripper] it is not scoped to the endpoint's host.
+type userAgentRoundTripper struct {
+	next      http.RoundTripper
+	userAgent string
+}
+
+func (rt *userAgentRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.Header.Set("User-Agent", rt.userAgent)
 	return rt.next.RoundTrip(req)
 }
 

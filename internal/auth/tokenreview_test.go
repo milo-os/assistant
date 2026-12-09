@@ -210,10 +210,11 @@ func TestTR_InvalidCARejected(t *testing.T) {
 // The default HTTP reviewer POSTs the TokenReview to the k8s tokenreviews
 // endpoint with the assistant's bearer token, and reads back the decided status.
 func TestTR_HTTPReviewer_Authenticated(t *testing.T) {
-	var gotPath, gotAuth, gotToken string
+	var gotPath, gotAuth, gotAgent, gotToken string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
+		gotAgent = r.Header.Get("User-Agent")
 		body, _ := io.ReadAll(r.Body)
 		var in TokenReview
 		_ = json.Unmarshal(body, &in)
@@ -239,6 +240,9 @@ func TestTR_HTTPReviewer_Authenticated(t *testing.T) {
 	}
 	if gotAuth != "Bearer svc-token" {
 		t.Errorf("authorization = %q", gotAuth)
+	}
+	if !strings.HasPrefix(gotAgent, "datum-assistant-controller/") {
+		t.Errorf("User-Agent = %q", gotAgent)
 	}
 	if gotToken != "tok-abc" {
 		t.Errorf("reviewed token = %q", gotToken)

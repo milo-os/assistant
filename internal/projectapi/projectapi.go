@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/milo-os/assistant/internal/credentialpolicy"
+	"github.com/milo-os/assistant/internal/version"
 )
 
 // projectPrefix is the path a project's own API is served under. Everything
@@ -567,6 +568,7 @@ func (p *Project) do(ctx context.Context, method, path string, query url.Values,
 		req.Header.Set("Authorization", "Bearer "+p.token)
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", version.UserAgent(version.Assistant))
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

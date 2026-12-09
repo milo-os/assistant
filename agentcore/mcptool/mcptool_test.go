@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -108,6 +109,56 @@ func TestSessionListsAndCallsTools(t *testing.T) {
 	// The un-namespaced tool name and args reached the wire.
 	if len(calls) != 1 || calls[0] != "p-1" {
 		t.Fatalf("server calls = %v", calls)
+	}
+}
+
+// The server sees who is calling twice: in the HTTP User-Agent on every
+// request, and in the clientInfo of the MCP initialize.
+func TestConnectIdentifiesTheClient(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		userAgents = map[string]bool{}
+		clientInfo *mcp.Implementation
+	)
+	server := mcp.NewServer(&mcp.Implementation{Name: "fake-streamco", Version: "1.0.0"}, &mcp.ServerOptions{
+		InitializedHandler: func(_ context.Context, req *mcp.InitializedRequest) {
+			mu.Lock()
+			defer mu.Unlock()
+			clientInfo = req.Session.InitializeParams().ClientInfo
+		},
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		userAgents[r.Header.Get("User-Agent")] = true
+		mu.Unlock()
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	const userAgent = "datum-assistant/v1.2.3 (linux/amd64)"
+	sess, err := Connect(context.Background(), Options{
+		Endpoint:      srv.URL,
+		ClientVersion: "v1.2.3",
+		UserAgent:     userAgent,
+	})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if _, err := sess.Tools(context.Background()); err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(userAgents) != 1 || !userAgents[userAgent] {
+		t.Fatalf("User-Agents seen = %v, want only %q", userAgents, userAgent)
+	}
+	if clientInfo == nil || clientInfo.Name != "datum-assistant" || clientInfo.Version != "v1.2.3" {
+		t.Fatalf("clientInfo = %+v, want datum-assistant v1.2.3", clientInfo)
 	}
 }
 

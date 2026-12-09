@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/milo-os/assistant/internal/version"
 )
 
 // Knowledge composition defaults (Tier 1).
@@ -169,6 +171,7 @@ func fetchKnowledgeSource(ctx context.Context, serviceName string, src Knowledge
 		opts.logger.Warn("capability.knowledge.fetch_failed", "service", serviceName, "url", src.URL, "error", err.Error())
 		return "", fmt.Errorf("knowledge source %s: %w", src.URL, err)
 	}
+	req.Header.Set("User-Agent", version.UserAgent(version.Assistant))
 	resp, err := opts.httpClient.Do(req)
 	if err != nil {
 		opts.logger.Warn("capability.knowledge.fetch_failed", "service", serviceName, "url", src.URL, "error", err.Error())

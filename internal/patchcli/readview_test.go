@@ -13,9 +13,9 @@ import (
 // token and is addressed to the project the caller selected — not to whatever
 // cluster kubectl's current context happens to name.
 func TestReadViewDirectUsesDatumctlTokenAndProject(t *testing.T) {
-	var gotAuth, gotPath string
+	var gotAuth, gotAgent, gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth, gotPath = r.Header.Get("Authorization"), r.URL.Path
+		gotAuth, gotAgent, gotPath = r.Header.Get("Authorization"), r.Header.Get("User-Agent"), r.URL.Path
 		_, _ = w.Write([]byte(`{"kind":"ConversationList","items":[]}`))
 	}))
 	defer srv.Close()
@@ -34,6 +34,10 @@ func TestReadViewDirectUsesDatumctlTokenAndProject(t *testing.T) {
 	}
 	if gotAuth != "Bearer tok-123" {
 		t.Errorf("Authorization = %q, want the datumctl token", gotAuth)
+	}
+	// datumctl-<plugin> is what Activity's classifier reads as the CLI.
+	if !strings.HasPrefix(gotAgent, "datumctl-assistant/") {
+		t.Errorf("User-Agent = %q", gotAgent)
 	}
 	// The project control-plane prefix is what scopes the request; without it
 	// Milo has no project context and the authorizer denies the read.
@@ -105,10 +109,11 @@ func TestReadViewWithoutTokenFallsBackToKubectl(t *testing.T) {
 // object can be disturbed, sent to the conversation itself under the project's
 // control plane with the datumctl token.
 func TestReadViewArchiveSendsAMergePatch(t *testing.T) {
-	var gotMethod, gotPath, gotType, gotAuth string
+	var gotMethod, gotPath, gotType, gotAuth, gotAgent string
 	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod, gotPath, gotType, gotAuth = r.Method, r.URL.Path, r.Header.Get("Content-Type"), r.Header.Get("Authorization")
+		gotAgent = r.Header.Get("User-Agent")
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
 		_, _ = w.Write([]byte(`{"kind":"Conversation","metadata":{"name":"ctx-1"},"spec":{"archived":true},"status":{"archivedAt":"2026-07-18T09:00:00Z"}}`))
 	}))
@@ -129,6 +134,9 @@ func TestReadViewArchiveSendsAMergePatch(t *testing.T) {
 	}
 	if gotAuth != "Bearer tok-123" {
 		t.Errorf("Authorization = %q", gotAuth)
+	}
+	if !strings.HasPrefix(gotAgent, "datumctl-assistant/") {
+		t.Errorf("User-Agent = %q", gotAgent)
 	}
 	spec, _ := gotBody["spec"].(map[string]any)
 	if len(gotBody) != 1 || len(spec) != 1 || spec["archived"] != true {
@@ -151,9 +159,9 @@ func TestReadViewArchiveSendsAMergePatch(t *testing.T) {
 // the apiserver's own message.
 func TestReadViewDeleteConversation(t *testing.T) {
 	status := http.StatusAccepted
-	var gotMethod, gotPath string
+	var gotMethod, gotPath, gotAgent string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath = r.Method, r.URL.Path
+		gotMethod, gotPath, gotAgent = r.Method, r.URL.Path, r.Header.Get("User-Agent")
 		w.WriteHeader(status)
 		if status == http.StatusNotFound {
 			_, _ = w.Write([]byte(`{"kind":"Status","message":"conversations.assistant.miloapis.com \"ctx-1\" not found","reason":"NotFound"}`))
@@ -167,6 +175,9 @@ func TestReadViewDeleteConversation(t *testing.T) {
 	}
 	if gotMethod != http.MethodDelete || !strings.HasSuffix(gotPath, "/namespaces/p/conversations/ctx-1") {
 		t.Errorf("request = %s %s", gotMethod, gotPath)
+	}
+	if !strings.HasPrefix(gotAgent, "datumctl-assistant/") {
+		t.Errorf("User-Agent = %q", gotAgent)
 	}
 	status = http.StatusNotFound
 	err := view.deleteConversation(context.Background(), "p", "ctx-1")

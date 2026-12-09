@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/milo-os/assistant/internal/credentialpolicy"
+	"github.com/milo-os/assistant/internal/version"
 )
 
 const (
@@ -152,6 +153,7 @@ func (e *Emitter) postBatch(ctx context.Context, batch []CloudEvent) (int, error
 		return 0, err
 	}
 	req.Header.Set("content-type", "application/json")
+	req.Header.Set("User-Agent", version.UserAgent(version.Assistant))
 	if e.apiKey != "" {
 		req.Header.Set("x-api-key", e.apiKey)
 	}
