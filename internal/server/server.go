@@ -26,6 +26,7 @@ import (
 	"github.com/milo-os/assistant/internal/config"
 	"github.com/milo-os/assistant/internal/history"
 	appmetrics "github.com/milo-os/assistant/internal/metrics"
+	"github.com/milo-os/assistant/internal/ratelimit"
 )
 
 // readinessTimeout bounds the dependency check behind GET /readyz so a hung
@@ -76,6 +77,8 @@ type Deps struct {
 	// layer records into. Nil builds a fresh, unshared instance rather than
 	// leaving those series absent from /metrics.
 	Metrics *appmetrics.Metrics
+
+	ChatLimiter *ratelimit.Limiter
 }
 
 // New builds the assistant's HTTP handler from deps. The A2A JSON-RPC endpoint
@@ -126,6 +129,7 @@ func New(deps Deps) http.Handler {
 		authenticator: deps.Authenticator,
 		authorizer:    deps.Authorizer,
 		taskStore:     store,
+		limiter:       deps.ChatLimiter,
 		logger:        logger,
 		next:          jsonrpc,
 	}
@@ -159,7 +163,7 @@ func New(deps Deps) http.Handler {
 	// that don't want to speak A2A's JSON-RPC framing — see chat_stream.go. Same
 	// bearer-token authn/project authz as POST /a2a, same Runner and turn
 	// semantics, different wire shape.
-	mux.Handle("POST /chat/conversations/{contextId}/sendmessage", chatStreamHandler(deps.Runner, deps.Authenticator, deps.Authorizer, logger))
+	mux.Handle("POST /chat/conversations/{contextId}/sendmessage", chatStreamHandler(deps.Runner, deps.ChatLimiter, deps.Authenticator, deps.Authorizer, logger))
 
 	// Outer-to-inner: tracing → request-id/logging → metrics → routes.
 	// otelhttp is outermost so it extracts an inbound W3C traceparent (or

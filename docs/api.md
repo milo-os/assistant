@@ -100,6 +100,11 @@ Deviations (intentional, documented):
   (missing/unknown token → 401; a project the token doesn't grant →
   403). Protocol/validation errors use JSON-RPC error objects with HTTP
   200.
+- **A caller over the chat rate limit gets HTTP `429`** on
+  `SendMessage`/`SendStreamingMessage`, with a `Retry-After` header in
+  seconds and a `{"error": ...}` body. The chat endpoint answers the same
+  way, and the apiserver's `sendmessage` answers a `TooManyRequests`
+  Status. See `CHAT_RATE_LIMIT` in [configuration.md](configuration.md).
 - **`SendStreamingMessage`** does not surface intermediate tool-call
   events as SSE frames — the metering pipeline and the provider MCP
   server log are the authoritative record of a tool invocation.

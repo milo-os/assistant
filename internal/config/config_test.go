@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // load supplies the control-plane endpoint every deployment needs, so
@@ -556,5 +557,52 @@ func TestLoad_AssistantExecKeyIsSeparateAndOptional(t *testing.T) {
 	}
 	if cfg.PlanTokenKey != "resource-plan-secret" || cfg.AssistantExecKey != encoded {
 		t.Fatalf("keys crossed or untrimmed: plan=%q exec=%q", cfg.PlanTokenKey, cfg.AssistantExecKey)
+	}
+}
+
+func TestLoad_ChatRateLimitDefaults(t *testing.T) {
+	cfg, err := load(t, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ChatRateLimit.Limit != DefaultChatRateLimit || cfg.ChatRateLimit.Window != DefaultChatRateLimitWindow {
+		t.Errorf("chat rate limit = %+v, want %d per %v", cfg.ChatRateLimit, DefaultChatRateLimit, DefaultChatRateLimitWindow)
+	}
+}
+
+func TestLoad_ChatRateLimitOverrides(t *testing.T) {
+	cfg, err := load(t, map[string]string{"CHAT_RATE_LIMIT": "20", "CHAT_RATE_LIMIT_WINDOW": "5m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ChatRateLimit.Limit != 20 || cfg.ChatRateLimit.Window != 5*time.Minute {
+		t.Errorf("chat rate limit = %+v, want 20 per 5m", cfg.ChatRateLimit)
+	}
+
+	cfg, err = load(t, map[string]string{"CHAT_RATE_LIMIT": "0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ChatRateLimit.Limit != 0 {
+		t.Errorf("limit = %d, want 0 (disabled)", cfg.ChatRateLimit.Limit)
+	}
+}
+
+func TestLoad_ChatRateLimitInvalid(t *testing.T) {
+	cases := map[string]map[string]string{
+		"CHAT_RATE_LIMIT":        {"CHAT_RATE_LIMIT": "-1"},
+		"CHAT_RATE_LIMIT_WINDOW": {"CHAT_RATE_LIMIT_WINDOW": "500ms"},
+	}
+	for field, env := range cases {
+		t.Run(field, func(t *testing.T) {
+			_, err := load(t, env)
+			if !hasFieldError(t, err, field) {
+				t.Errorf("no field error for %s: %v", field, err)
+			}
+		})
+	}
+	_, err := load(t, map[string]string{"CHAT_RATE_LIMIT": "lots"})
+	if !hasFieldError(t, err, "CHAT_RATE_LIMIT") {
+		t.Errorf("a non-number limit was accepted: %v", err)
 	}
 }

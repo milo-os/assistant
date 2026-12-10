@@ -11,9 +11,11 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/endpoints/request"
 
 	"github.com/milo-os/assistant/internal/a2a"
+	"github.com/milo-os/assistant/internal/ratelimit"
 )
 
 // fakeRunner is a scripted a2a.AgentRunner: it replays a fixed sequence of
@@ -82,7 +84,7 @@ func TestSendMessageConnect_CompletedRun(t *testing.T) {
 		toolFinish: []a2a.ToolActivity{{ID: "c1", Name: "list_workloads", OK: true, Elapsed: 5 * time.Millisecond}},
 		result:     a2a.RunResult{State: a2a.RunCompleted, Text: "Hello world"},
 	}
-	rest := NewSendMessageREST(runner)
+	rest := NewSendMessageREST(runner, nil)
 	ctx := request.WithNamespace(context.Background(), "demo")
 
 	rec, events := doConnect(t, rest, ctx, "ctx-1", `{"text":"hi there"}`)
@@ -133,7 +135,7 @@ func TestSendMessageConnect_OptionsFrame(t *testing.T) {
 		}}},
 		result: a2a.RunResult{State: a2a.RunCompleted, Text: "Let's get you deployed."},
 	}
-	_, events := doConnect(t, NewSendMessageREST(runner), request.WithNamespace(context.Background(), "demo"), "ctx-1", `{"text":"hi"}`)
+	_, events := doConnect(t, NewSendMessageREST(runner, nil), request.WithNamespace(context.Background(), "demo"), "ctx-1", `{"text":"hi"}`)
 
 	if len(events) != 3 {
 		t.Fatalf("got %d events, want 3: %+v", len(events), events)
@@ -150,7 +152,7 @@ func TestSendMessageConnect_OptionsFrame(t *testing.T) {
 
 func TestSendMessageConnect_FailedRun(t *testing.T) {
 	runner := &fakeRunner{result: a2a.RunResult{State: a2a.RunFailed, Error: "model unavailable"}}
-	rest := NewSendMessageREST(runner)
+	rest := NewSendMessageREST(runner, nil)
 	ctx := request.WithNamespace(context.Background(), "demo")
 
 	_, events := doConnect(t, rest, ctx, "ctx-1", `{"text":"hi"}`)
@@ -165,7 +167,7 @@ func TestSendMessageConnect_FailedRun(t *testing.T) {
 
 func TestSendMessageConnect_MentionsPassedThrough(t *testing.T) {
 	runner := &fakeRunner{result: a2a.RunResult{State: a2a.RunCompleted}}
-	rest := NewSendMessageREST(runner)
+	rest := NewSendMessageREST(runner, nil)
 	ctx := request.WithNamespace(context.Background(), "demo")
 
 	doConnect(t, rest, ctx, "ctx-1", `{"text":"hi","mentions":[{"kind":"Workload","name":"api"}]}`)
@@ -186,7 +188,7 @@ func (r *recordingResponder) Object(int, runtime.Object) {}
 func (r *recordingResponder) Error(err error)            { r.err = err }
 
 func TestSendMessageConnect_MissingTextIsBadRequest(t *testing.T) {
-	rest := NewSendMessageREST(&fakeRunner{})
+	rest := NewSendMessageREST(&fakeRunner{}, nil)
 	ctx := request.WithNamespace(context.Background(), "demo")
 	responder := &recordingResponder{}
 	handler, err := rest.Connect(ctx, "ctx-1", nil, responder)
@@ -203,7 +205,7 @@ func TestSendMessageConnect_MissingTextIsBadRequest(t *testing.T) {
 }
 
 func TestSendMessageConnect_UnknownNamespaceIsBadRequest(t *testing.T) {
-	rest := NewSendMessageREST(&fakeRunner{})
+	rest := NewSendMessageREST(&fakeRunner{}, nil)
 	_, err := rest.Connect(context.Background(), "ctx-1", nil, nil)
 	if !apierrors.IsBadRequest(err) {
 		t.Fatalf("err = %v, want BadRequest (no namespace)", err)
@@ -211,7 +213,7 @@ func TestSendMessageConnect_UnknownNamespaceIsBadRequest(t *testing.T) {
 }
 
 func TestSendMessageConnect_InvalidNameIsBadRequest(t *testing.T) {
-	rest := NewSendMessageREST(&fakeRunner{})
+	rest := NewSendMessageREST(&fakeRunner{}, nil)
 	ctx := request.WithNamespace(context.Background(), "demo")
 	_, err := rest.Connect(ctx, "foo\x00bar", nil, nil)
 	if !apierrors.IsBadRequest(err) {
@@ -220,7 +222,7 @@ func TestSendMessageConnect_InvalidNameIsBadRequest(t *testing.T) {
 }
 
 func TestSendMessageConnect_NilRunnerIsServiceUnavailable(t *testing.T) {
-	rest := NewSendMessageREST(nil)
+	rest := NewSendMessageREST(nil, nil)
 	ctx := request.WithNamespace(context.Background(), "demo")
 	_, err := rest.Connect(ctx, "ctx-1", nil, nil)
 	if err == nil || !apierrors.IsServiceUnavailable(err) {
@@ -228,8 +230,30 @@ func TestSendMessageConnect_NilRunnerIsServiceUnavailable(t *testing.T) {
 	}
 }
 
+func TestSendMessageConnect_TooManyRequestsPastTheRateLimit(t *testing.T) {
+	limiter := ratelimit.New(ratelimit.NewMemoryStore(), 1, 24*time.Hour, nil, nil)
+	rest := NewSendMessageREST(&fakeRunner{}, limiter)
+	ctx := request.WithUser(request.WithNamespace(context.Background(), "demo"), &user.DefaultInfo{Name: "alice"})
+
+	if _, err := rest.Connect(ctx, "ctx-1", nil, nil); err != nil {
+		t.Fatalf("first turn: %v", err)
+	}
+	_, err := rest.Connect(ctx, "ctx-1", nil, nil)
+	if !apierrors.IsTooManyRequests(err) {
+		t.Fatalf("err = %v, want TooManyRequests", err)
+	}
+	if seconds, ok := apierrors.SuggestsClientDelay(err); !ok || seconds < 1 {
+		t.Errorf("retryAfterSeconds = %d (set %v), want a positive delay", seconds, ok)
+	}
+
+	other := request.WithUser(request.WithNamespace(context.Background(), "demo"), &user.DefaultInfo{Name: "bob"})
+	if _, err := rest.Connect(other, "ctx-1", nil, nil); err != nil {
+		t.Fatalf("another caller was limited on alice's count: %v", err)
+	}
+}
+
 func TestSendMessageREST_ConnectMethodsIsPostOnly(t *testing.T) {
-	rest := NewSendMessageREST(&fakeRunner{})
+	rest := NewSendMessageREST(&fakeRunner{}, nil)
 	methods := rest.ConnectMethods()
 	if len(methods) != 1 || methods[0] != http.MethodPost {
 		t.Fatalf("ConnectMethods = %v, want [POST]", methods)

@@ -15,6 +15,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/milo-os/assistant/internal/credentialpolicy"
 )
@@ -78,6 +79,9 @@ const (
 	DefaultAnthropicModel = "claude-sonnet-4-6"
 	DefaultGatewayModel   = "patch-stub-v1"
 	defaultHost           = "0.0.0.0"
+
+	DefaultChatRateLimit       = 300
+	DefaultChatRateLimitWindow = time.Minute
 )
 
 // AuthConfig holds the authentication and authorization settings.
@@ -152,6 +156,11 @@ type UsageConfig struct {
 	GatewayURL string
 	// GatewayAPIKey is an optional collector api-key (USAGE_GATEWAY_API_KEY).
 	GatewayAPIKey string
+}
+
+type ChatRateLimitConfig struct {
+	Limit  int
+	Window time.Duration
 }
 
 // Config is the fully-parsed service configuration.
@@ -264,6 +273,8 @@ type Config struct {
 
 	Model ModelConfig
 	Usage UsageConfig
+
+	ChatRateLimit ChatRateLimitConfig
 
 	// Warnings are non-fatal configuration notes for the caller to log — a
 	// deprecated shape that still works today and will not tomorrow. They are
@@ -435,6 +446,25 @@ func Load(getenv func(string) string) (*Config, error) {
 			"must be a postgres:// or postgresql:// URL (or empty for in-memory history)"})
 	}
 
+	chatRateLimit := DefaultChatRateLimit
+	if raw := env("CHAT_RATE_LIMIT"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			errs = append(errs, FieldError{"CHAT_RATE_LIMIT", fmt.Sprintf("must be a whole number, 0 to disable, got %q", raw)})
+		} else {
+			chatRateLimit = n
+		}
+	}
+	chatRateLimitWindow := DefaultChatRateLimitWindow
+	if raw := env("CHAT_RATE_LIMIT_WINDOW"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < time.Second {
+			errs = append(errs, FieldError{"CHAT_RATE_LIMIT_WINDOW", fmt.Sprintf("must be a duration of at least 1s, got %q", raw)})
+		} else {
+			chatRateLimitWindow = d
+		}
+	}
+
 	// ── Production-posture invariants ─────────────────────────
 	// Refuse to boot on a configuration that silently forwards a credential over
 	// plaintext http. The only exception is the explicit dev escape hatch above,
@@ -502,6 +532,10 @@ func Load(getenv func(string) string) (*Config, error) {
 		Usage: UsageConfig{
 			GatewayURL:    usageGatewayURL,
 			GatewayAPIKey: usageGatewayAPIKey,
+		},
+		ChatRateLimit: ChatRateLimitConfig{
+			Limit:  chatRateLimit,
+			Window: chatRateLimitWindow,
 		},
 	}, nil
 }

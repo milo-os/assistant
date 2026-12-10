@@ -14,6 +14,7 @@ import (
 
 	assistanta2a "github.com/milo-os/assistant/internal/a2a"
 	"github.com/milo-os/assistant/internal/auth"
+	"github.com/milo-os/assistant/internal/ratelimit"
 )
 
 // A2A JSON-RPC method names as implemented by a2a-go v2 (real A2A v1.0). NOTE:
@@ -46,6 +47,7 @@ type authMiddleware struct {
 	authenticator auth.Authenticator
 	authorizer    auth.Authorizer
 	taskStore     taskstore.Store
+	limiter       *ratelimit.Limiter
 	logger        *slog.Logger
 	next          http.Handler
 }
@@ -83,6 +85,9 @@ func (m *authMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// authorize is exactly the hole peekEnvelope exists to close.
 	if err := m.authorize(ctx, principal, body); err != nil {
 		m.writeAuthErr(w, err, "Authorization failed")
+		return
+	}
+	if startsTurn(body) && !admitTurn(w, r, m.limiter, principal, "a2a") {
 		return
 	}
 
