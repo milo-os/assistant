@@ -27,8 +27,13 @@ interface ChatDockProps {
    * same value again is a no-op.
    */
   chatId?: string;
-  /** Called when the current conversation changes, once it is saved server side (has messages, no reply streaming). */
-  onChatChange?: (chatId: string) => void;
+  /**
+   * Called when the current conversation changes: with its id once it is
+   * saved server side (has messages, no reply streaming), and with `null`
+   * when the dock moves from a reported chat to a blank one (New chat, or
+   * archiving or deleting the open chat).
+   */
+  onChatChange?: (chatId: string | null) => void;
   /**
    * Where the host placed it: `dock` (default) is the tall, narrow side
    * panel, `inline` a wide area in the page body.
@@ -103,8 +108,9 @@ interface ChatDockProps {
  * `chatId` and `onChatChange` let the host move one conversation between
  * placements (e.g. from the page body into the dock). `onChatChange` reports
  * the current chat id once it is saved on the server (it has messages and no
- * reply is streaming), and again whenever it changes to another saved chat;
- * handing that id to
+ * reply is streaming), and again whenever it changes to another saved chat.
+ * Moving from a reported chat to a blank one reports `null`, so the host
+ * drops the old id. Handing a reported id to
  * another instance as `chatId` opens it there, once readiness allows, the
  * same way the prompt waits. A `prompt` that has not been acted on yet wins
  * over a `chatId` arriving with it. Only the persisted transcript is loaded,
@@ -203,13 +209,28 @@ export default function ChatDock({
   // reported: the assistant stores a conversation when a turn finishes with
   // an answer, so a blank chat, or one whose first reply is still streaming,
   // would 404 in another instance asked to open it.
+  //
+  // Moving from a reported chat to a blank, idle one (New chat, or archiving
+  // or deleting the open chat) reports `null`, so the host stops pointing at
+  // the old id, and clears the ref so going back to that chat reports it
+  // again. Nothing is reported while no id has been: the dock mounts blank
+  // before it opens a host `chatId`, and a `null` then would wipe that id. A
+  // transcript load is not blank either (its status is `submitted`).
   const savedChat = messageCount > 0 && workspace.status === 'ready';
+  const blankChat = messageCount === 0 && workspace.status === 'ready';
   const reportedChatIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!onChatChange || !savedChat || currentChatId === reportedChatIdRef.current) return;
+    if (!onChatChange) return;
+    if (blankChat) {
+      if (reportedChatIdRef.current === null) return;
+      reportedChatIdRef.current = null;
+      onChatChange(null);
+      return;
+    }
+    if (!savedChat || currentChatId === reportedChatIdRef.current) return;
     reportedChatIdRef.current = currentChatId;
     onChatChange(currentChatId);
-  }, [currentChatId, savedChat, onChatChange]);
+  }, [currentChatId, savedChat, blankChat, onChatChange]);
 
   const noProjectNotice = !project && (
     <p role="status" style={{ position: 'absolute', bottom: 0, left: 0, right: 0, opacity: 0.7 }}>

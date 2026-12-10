@@ -47,6 +47,9 @@ vi.mock('@datum-cloud/datum-ui/assistant', () => ({
     currentChatId: string;
     messages: UIMessage[];
     density?: string;
+    onNewChat: () => void;
+    onArchiveChat: (e: { stopPropagation: () => void }, chatId: string) => void;
+    onLoadChat: (chat: { id: string; title: string; updatedAt: number; messages: [] }) => void;
   }) => (
     <div
       data-testid="workspace"
@@ -58,6 +61,18 @@ vi.mock('@datum-cloud/datum-ui/assistant', () => ({
           Close
         </button>
       )}
+      <button type="button" onClick={props.onNewChat}>
+        New chat
+      </button>
+      <button type="button" onClick={(e) => props.onArchiveChat(e, props.currentChatId)}>
+        Archive open chat
+      </button>
+      <button
+        type="button"
+        onClick={() => props.onLoadChat({ id: 'chat-a', title: '', updatedAt: 0, messages: [] })}
+      >
+        Open chat-a from history
+      </button>
       <span data-testid="chat-id">{props.currentChatId}</span>
       {messageList(props.messages)}
     </div>
@@ -332,7 +347,7 @@ describe('ChatDock onChatChange', () => {
     expect(reported()).toEqual([]);
 
     // A re-render, even with a fresh callback identity, is not a change.
-    rerender({ onChatChange: (id: string) => onChatChange(id) });
+    rerender({ onChatChange: (id: string | null) => onChatChange(id) });
     await settle();
     expect(reported()).toEqual([]);
 
@@ -340,6 +355,72 @@ describe('ChatDock onChatChange', () => {
     await waitFor(() => expect(chatId()).toBe('chat-a'));
     await settle();
     expect(reported()).toEqual(['chat-a']);
+  });
+});
+
+describe('ChatDock onChatChange on a blank chat', () => {
+  const openChatA = async () => {
+    const onChatChange = vi.fn();
+    const reported = () => onChatChange.mock.calls.map(([id]) => id as string | null);
+    renderDockWith({ onChatChange, chatId: 'chat-a' });
+    await waitFor(() => expect(chatId()).toBe('chat-a'));
+    await settle();
+    expect(reported()).toEqual(['chat-a']);
+    return { reported };
+  };
+
+  it('reports null when New chat moves off a reported chat', async () => {
+    const { reported } = await openChatA();
+
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+    await settle();
+    expect(chatId()).not.toBe('chat-a');
+    expect(reported()).toEqual(['chat-a', null]);
+  });
+
+  it('reports null when the open chat is archived', async () => {
+    const { reported } = await openChatA();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Archive open chat' }));
+    await settle();
+    expect(chatId()).not.toBe('chat-a');
+    expect(reported()).toEqual(['chat-a', null]);
+  });
+
+  it('reports a chat again when the dock goes back to it after a blank one', async () => {
+    const { reported } = await openChatA();
+
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+    await settle();
+    expect(reported()).toEqual(['chat-a', null]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open chat-a from history' }));
+    await waitFor(() => expect(shownMessages()).toEqual(['user:hi from chat-a']));
+    await settle();
+    expect(reported()).toEqual(['chat-a', null, 'chat-a']);
+  });
+
+  it('reports no null when the host switches from one reported chat to another', async () => {
+    const onChatChange = vi.fn();
+    const reported = () => onChatChange.mock.calls.map(([id]) => id as string | null);
+    const { rerender } = renderDockWith({ onChatChange, chatId: 'chat-a' });
+    await waitFor(() => expect(chatId()).toBe('chat-a'));
+    await settle();
+
+    rerender({ onChatChange, chatId: 'chat-b' });
+    await waitFor(() => expect(shownMessages()).toEqual(['user:hi from chat-b']));
+    await settle();
+    expect(reported()).toEqual(['chat-a', 'chat-b']);
+  });
+
+  it('reports nothing for a blank chat when no chat was reported before', async () => {
+    const onChatChange = vi.fn();
+    renderDockWith({ onChatChange });
+    await settle();
+
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+    await settle();
+    expect(onChatChange).not.toHaveBeenCalled();
   });
 });
 
