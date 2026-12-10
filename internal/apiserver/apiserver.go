@@ -22,6 +22,7 @@ import (
 	"github.com/milo-os/assistant/internal/apiserver/registry/endpoint"
 	"github.com/milo-os/assistant/internal/gapreport"
 	"github.com/milo-os/assistant/internal/history"
+	"github.com/milo-os/assistant/internal/ratelimit"
 	"github.com/milo-os/assistant/pkg/apis/assistant/install"
 	"github.com/milo-os/assistant/pkg/apis/assistant/v1alpha1"
 )
@@ -67,6 +68,8 @@ type ExtraConfig struct {
 	// that subresource to be usable; a nil Runner makes Connect fail per-call
 	// rather than at startup, since ExtraConfig has no validation hook.
 	Runner a2a.AgentRunner
+
+	ChatLimiter *ratelimit.Limiter
 }
 
 // Config is the conversations apiserver config: the generic recommended config
@@ -127,7 +130,7 @@ func v1alpha1Storage(extra *ExtraConfig) map[string]rest.Storage {
 	return map[string]rest.Storage{
 		"conversations":             conversation.NewConversationREST(extra.Conversations),
 		"conversations/messages":    conversation.NewMessagesREST(extra.Conversations),
-		"conversations/sendmessage": conversation.NewSendMessageREST(extra.Runner),
+		"conversations/sendmessage": conversation.NewSendMessageREST(extra.Runner, extra.ChatLimiter),
 		"capabilitygapreports":      capabilitygapreport.NewCapabilityGapReportREST(extra.GapReports),
 		"capabilitygaps":            capabilitygapreport.NewCapabilityGapREST(extra.GapReports),
 		"assistantendpoints":        endpoint.NewAssistantEndpointREST(extra.PublicBaseURL),

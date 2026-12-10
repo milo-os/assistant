@@ -34,6 +34,8 @@ Environment variables, model backends, and the authentication/authorization seam
 | `GATEWAY_TOKEN_FILE` | — | Path to a bearer token proving which workload is calling the gateway. Re-read per request, so a rotated token keeps working. Not a model credential — the gateway still injects that. Refused on a non-https request unless `ALLOW_INSECURE_CREDENTIAL_FORWARDING` is on |
 | `USAGE_GATEWAY_URL` | — | Usage collector base URL; unset ⇒ emission is a no-op. Must be `https://` when `USAGE_GATEWAY_API_KEY` is set |
 | `USAGE_GATEWAY_API_KEY` | — | Optional `x-api-key` for the collector. A plaintext collector is refused at boot and at emit time unless `ALLOW_INSECURE_CREDENTIAL_FORWARDING` is on |
+| `CHAT_RATE_LIMIT` | `300` | Chat turns one caller may start per window, counted across `POST /chat/conversations/{contextId}/sendmessage`, `POST /a2a` `SendMessage`/`SendStreamingMessage` and the apiserver's `conversations/sendmessage`. Keyed on the authenticated user. A turn past the limit answers `429` with `Retry-After`. `0` disables the limit. The count lives in the `CONVERSATION_STORE_URL` database, so every replica of both binaries shares one budget; without a database it is per process |
+| `CHAT_RATE_LIMIT_WINDOW` | `1m` | Length of the fixed window `CHAT_RATE_LIMIT` counts over, as a Go duration of at least `1s` |
 
 > `GATEWAY_URL` (AI gateway, model traffic) is distinct from
 > `USAGE_GATEWAY_URL` (the metering collector) — different subsystems.

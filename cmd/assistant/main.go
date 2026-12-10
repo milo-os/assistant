@@ -23,6 +23,7 @@ import (
 	"github.com/milo-os/assistant/internal/config"
 	"github.com/milo-os/assistant/internal/logger"
 	appmetrics "github.com/milo-os/assistant/internal/metrics"
+	"github.com/milo-os/assistant/internal/ratelimit"
 	"github.com/milo-os/assistant/internal/server"
 	"github.com/milo-os/assistant/internal/taskstore"
 	"github.com/milo-os/assistant/internal/tracing"
@@ -106,6 +107,12 @@ func run() error {
 	defer runnerCleanup()
 	defer taskStoreCleanup()
 
+	chatLimiter, chatLimiterCleanup, err := newChatLimiter(ctx, cfg, log, metrics)
+	if err != nil {
+		return fmt.Errorf("failed to initialize chat rate limit: %w", err)
+	}
+	defer chatLimiterCleanup()
+
 	// runner also implements assistanta2a.Compactor (conversationRunner.Compact,
 	// see runner.go) over the exact same agent.Conversation instance Run turns
 	// against, so this is just exposing existing wiring, not building a second
@@ -130,6 +137,7 @@ func run() error {
 		SkillAdvertiser: advertiser,
 		ReadyCheck:      readyCheck(cfg, durableTasks, log),
 		Metrics:         metrics,
+		ChatLimiter:     chatLimiter,
 	}
 	if durableTasks != nil {
 		deps.TaskStore = durableTasks
@@ -157,6 +165,8 @@ func run() error {
 		"capabilityProviderUrl", nullable(cfg.CapabilityProviderURL),
 		"personaPromptFile", nullable(cfg.PersonaPromptFile),
 		"usageGateway", nullable(cfg.Usage.GatewayURL),
+		"chatRateLimit", cfg.ChatRateLimit.Limit,
+		"chatRateLimitWindow", cfg.ChatRateLimit.Window.String(),
 	)
 
 	// Serve until a signal arrives, then drain in-flight requests.
@@ -187,6 +197,20 @@ func run() error {
 		log.Info("server.shutdown.done")
 		return nil
 	}
+}
+
+func newChatLimiter(ctx context.Context, cfg *config.Config, log *slog.Logger, metrics *appmetrics.Metrics) (*ratelimit.Limiter, func(), error) {
+	if cfg.ChatRateLimit.Limit <= 0 {
+		return nil, func() {}, nil
+	}
+	if cfg.ConversationStoreURL == "" {
+		return ratelimit.New(ratelimit.NewMemoryStore(), cfg.ChatRateLimit.Limit, cfg.ChatRateLimit.Window, log, metrics), func() {}, nil
+	}
+	store, err := ratelimit.NewPostgresStore(ctx, cfg.ConversationStoreURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ratelimit.New(store, cfg.ChatRateLimit.Limit, cfg.ChatRateLimit.Window, log, metrics), store.Close, nil
 }
 
 // readyCheck composes the readiness probe: the durable task store must be
