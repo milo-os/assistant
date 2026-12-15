@@ -12,9 +12,11 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
 
 	"github.com/milo-os/assistant/internal/a2a"
+	"github.com/milo-os/assistant/internal/ratelimit"
 	"github.com/milo-os/assistant/internal/sse"
 	"github.com/milo-os/assistant/internal/tenant"
 	"github.com/milo-os/assistant/pkg/apis/assistant"
@@ -32,7 +34,8 @@ const maxSendMessageBodyBytes = 64 << 10
 // executor drives for A2A traffic, just adapted to SSE instead of JSON-RPC
 // streaming (see the package doc on the SSE event shapes this emits).
 type SendMessageREST struct {
-	runner a2a.AgentRunner
+	runner  a2a.AgentRunner
+	limiter *ratelimit.Limiter
 }
 
 var (
@@ -42,8 +45,8 @@ var (
 )
 
 // NewSendMessageREST builds the sendmessage subresource over the given runner.
-func NewSendMessageREST(runner a2a.AgentRunner) *SendMessageREST {
-	return &SendMessageREST{runner: runner}
+func NewSendMessageREST(runner a2a.AgentRunner, limiter *ratelimit.Limiter) *SendMessageREST {
+	return &SendMessageREST{runner: runner, limiter: limiter}
 }
 
 // New returns the parent Conversation type: sendmessage has no KRM object of
@@ -139,6 +142,14 @@ func (r *SendMessageREST) Connect(ctx context.Context, id string, _ runtime.Obje
 	}
 	if !validConversationName(id) {
 		return nil, apierrors.NewBadRequest("invalid conversation name")
+	}
+	var subject string
+	if u, ok := request.UserFrom(ctx); ok {
+		subject = u.GetName()
+	}
+	if wait, ok := r.limiter.Allow(ctx, subject, "sendmessage"); !ok {
+		seconds := ratelimit.RetryAfterSeconds(wait)
+		return nil, apierrors.NewTooManyRequests(fmt.Sprintf("Too many chat requests, try again in %d seconds", seconds), seconds)
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

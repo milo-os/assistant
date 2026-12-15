@@ -34,6 +34,7 @@ import (
 	"github.com/milo-os/assistant/internal/gapreport"
 	"github.com/milo-os/assistant/internal/history"
 	appmetrics "github.com/milo-os/assistant/internal/metrics"
+	"github.com/milo-os/assistant/internal/ratelimit"
 	"github.com/milo-os/assistant/internal/tracing"
 	"github.com/milo-os/assistant/internal/version"
 	generatedopenapi "github.com/milo-os/assistant/pkg/generated/openapi"
@@ -226,12 +227,27 @@ func (o *serverOptions) config(ctx context.Context) (*assistantapiserver.Config,
 		return nil, nil, fmt.Errorf("build agent runner: %w", err)
 	}
 
+	var chatLimiter *ratelimit.Limiter
+	limitStoreCleanup := func() {}
+	if agentCfg.ChatRateLimit.Limit > 0 {
+		limitStore, err := ratelimit.NewPostgresStore(ctx, o.PostgresDSN)
+		if err != nil {
+			store.Close()
+			gapStore.Close()
+			runnerCleanup()
+			return nil, nil, fmt.Errorf("connect chat rate limit store: %w", err)
+		}
+		limitStoreCleanup = limitStore.Close
+		chatLimiter = ratelimit.New(limitStore, agentCfg.ChatRateLimit.Limit, agentCfg.ChatRateLimit.Window, slog.Default(), nil)
+	}
+
 	return &assistantapiserver.Config{
 			GenericConfig: genericConfig,
 			ExtraConfig: assistantapiserver.ExtraConfig{
 				Conversations: store,
 				GapReports:    gapStore,
 				Runner:        runner,
+				ChatLimiter:   chatLimiter,
 				// The address clients should send A2A traffic to: the same
 				// normalized value the agent card and usage events use.
 				PublicBaseURL: advertisedBaseURL(os.Getenv, agentCfg),
@@ -240,6 +256,7 @@ func (o *serverOptions) config(ctx context.Context) (*assistantapiserver.Config,
 			store.Close()
 			gapStore.Close()
 			runnerCleanup()
+			limitStoreCleanup()
 		}, nil
 }
 

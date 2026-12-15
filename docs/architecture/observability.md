@@ -16,10 +16,11 @@ The service exports Prometheus metrics covering the stages of a turn.
 | `assistant_tool_call_total` | Provider tool invocations |
 | `assistant_history_compaction_total` | Conversations summarized |
 | `assistant_gap_report_total` | Capability gaps recorded |
+| `assistant_chat_rate_limited_total` | Chat turns refused for exceeding `CHAT_RATE_LIMIT` |
 
-The last two are product signals rather than health signals. Rising compaction
-means conversations are outgrowing context; rising gap reports mean customers
-keep asking for something no entitled tool can do.
+Compaction and gap reports are product signals rather than health signals.
+Rising compaction means conversations are outgrowing context; rising gap
+reports mean customers keep asking for something no entitled tool can do.
 
 ## Traces
 

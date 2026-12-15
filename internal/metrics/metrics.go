@@ -105,6 +105,8 @@ type Metrics struct {
 	// worth an alert. It is labeled rather than bare so a second reason can be
 	// added without breaking a dashboard.
 	CapabilityScopeDropped *prometheus.CounterVec
+
+	ChatRateLimited *prometheus.CounterVec
 }
 
 // New builds an unregistered Metrics set. The caller that owns a Prometheus
@@ -163,6 +165,10 @@ func New() *Metrics {
 			Name: "assistant_capability_scope_dropped_total",
 			Help: "Capability documents dropped by the tenant-scope gate, by reason (mismatch).",
 		}, []string{"reason"}),
+		ChatRateLimited: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "assistant_chat_rate_limited_total",
+			Help: "Chat turns refused because the caller exceeded the chat rate limit, by route.",
+		}, []string{"route"}),
 	}
 }
 
@@ -174,6 +180,7 @@ func (m *Metrics) Collectors() []prometheus.Collector {
 		m.TurnDuration, m.ToolCalls, m.ModelCallDuration, m.CompactionTotal, m.GapReportTotal,
 		m.CapabilityFetchTotal, m.CapabilityFetchDuration, m.CapabilityCacheEntryAge,
 		m.CapabilityCacheEntries, m.CapabilityStatusWriteTotal, m.CapabilityScopeDropped,
+		m.ChatRateLimited,
 	}
 }
 
@@ -282,4 +289,11 @@ func (m *Metrics) RecordCapabilityScopeDropped(reason string) {
 		return
 	}
 	m.CapabilityScopeDropped.WithLabelValues(reason).Inc()
+}
+
+func (m *Metrics) RecordChatRateLimited(route string) {
+	if m == nil {
+		return
+	}
+	m.ChatRateLimited.WithLabelValues(route).Inc()
 }

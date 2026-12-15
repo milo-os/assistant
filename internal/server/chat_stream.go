@@ -8,6 +8,7 @@ import (
 
 	assistanta2a "github.com/milo-os/assistant/internal/a2a"
 	"github.com/milo-os/assistant/internal/auth"
+	"github.com/milo-os/assistant/internal/ratelimit"
 	"github.com/milo-os/assistant/internal/sse"
 )
 
@@ -51,7 +52,7 @@ var chatStreamKeepAlive = sse.KeepAliveInterval
 // separate scheme. Unlike POST /a2a it carries no task/message-id lifecycle:
 // each call is one turn, run and returned; there is nothing to GetTask or
 // CancelTask afterward.
-func chatStreamHandler(runner assistanta2a.AgentRunner, authenticator auth.Authenticator, authorizer auth.Authorizer, logger *slog.Logger) http.HandlerFunc {
+func chatStreamHandler(runner assistanta2a.AgentRunner, limiter *ratelimit.Limiter, authenticator auth.Authenticator, authorizer auth.Authorizer, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 
@@ -105,6 +106,9 @@ func chatStreamHandler(runner assistanta2a.AgentRunner, authenticator auth.Authe
 
 		if runner == nil {
 			writeAuthError(w, http.StatusServiceUnavailable, "Chat is not available")
+			return
+		}
+		if !admitTurn(w, r, limiter, principal, "chat") {
 			return
 		}
 
