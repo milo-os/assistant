@@ -30,7 +30,7 @@ type draftThenSend struct {
 
 func (d *draftThenSend) Definition() agentcore.ToolDefinition {
 	return agentcore.ToolDefinition{Name: d.name, Description: "Send it. Takes two calls.",
-		InputSchema: json.RawMessage(`{"type":"object","required":["title"],"properties":{"title":{"type":"string"},"body":{"type":"string"},"confirmToken":{"type":"string"}}}`)}
+		InputSchema: json.RawMessage(`{"type":"object","required":["title","confirmToken"],"properties":{"title":{"type":"string"},"body":{"type":"string"},"confirmToken":{"type":"string"}}}`)}
 }
 
 func (d *draftThenSend) Execute(_ context.Context, input json.RawMessage) (string, error) {
@@ -270,6 +270,30 @@ func TestASecurityReportNeedsEveryPartShown(t *testing.T) {
 	}
 }
 
+func TestLeavingADetailOutIsntAnotherReport(t *testing.T) {
+	c := newChat(t, history.NewMemoryStore(), "security__report")
+	const shown = "Title: Tokens leak\nDescription: One project reads another's.\nAffects: connectors\nPublic credit: Ada"
+	c.replied("report it", shown+"\nFile it?", "")
+	full := `{"title":"Tokens leak","description":"One project reads another's.","affected":"connectors","creditPublicly":true,"creditName":"Ada"}`
+	if _, err := c.says("yes").Execute(context.Background(), json.RawMessage(full)); err != nil {
+		t.Fatal(err)
+	}
+	// Everything left was shown, so only the ledger stands in the way.
+	c.replied("yes", "Filed: "+shown, "")
+	for _, less := range []string{
+		`{"title":"Tokens leak","description":"One project reads another's."}`,
+		`{"title":"Tokens leak","description":"One project reads another's.","affected":"connectors","creditPublicly":false}`,
+		`{"title":"Tokens leak","description":"One project reads another\u0027s.","affected":"connectors","creditPublicly":true,"creditName":"Ada"}`,
+	} {
+		if _, err := c.says("ok thanks").Execute(context.Background(), json.RawMessage(less)); err == nil || !strings.Contains(err.Error(), "already sent") {
+			t.Errorf("%s: err = %v", less, err)
+		}
+	}
+	if len(c.tool.sent) != 1 {
+		t.Errorf("filed %d times", len(c.tool.sent))
+	}
+}
+
 func TestAFailedSendIsNotTriedAgainOnTheSameYes(t *testing.T) {
 	c := newChat(t, history.NewMemoryStore(), "feedback__submit")
 	c.replied("draft it", shownWell, "")
@@ -294,7 +318,7 @@ func TestAFailedSendIsNotTriedAgainOnTheSameYes(t *testing.T) {
 func TestTheModelIsNotOfferedAToken(t *testing.T) {
 	c := newChat(t, history.NewMemoryStore(), "feedback__submit")
 	def := c.says("hello").Definition()
-	if strings.Contains(string(def.InputSchema), confirmTokenField) || !strings.Contains(string(def.InputSchema), `"body"`) || !strings.Contains(string(def.InputSchema), `"required"`) {
+	if strings.Contains(string(def.InputSchema), confirmTokenField) || !strings.Contains(string(def.InputSchema), `"body"`) || !strings.Contains(string(def.InputSchema), `"required":["title"]`) {
 		t.Errorf("schema = %s", def.InputSchema)
 	}
 	if !strings.HasPrefix(def.Description, "Send it.") || !strings.Contains(def.Description, "plain yes") {

@@ -287,12 +287,18 @@ func NewRunner(ctx context.Context, cfg *config.Config, log *slog.Logger, metric
 		}
 		prevCleanup := cleanup
 		cleanup = func() { prevCleanup(); pg.Close() }
-	} else if platformAPI != nil && len(planTokenKey) > 0 {
-		log.Warn("plan_approvals.disabled",
-			"tool", basetools.ResourcesApplyToolName,
-			"note", "CONVERSATION_STORE_URL not set — applying plans is disabled: a spent approval "+
-				"must be recorded durably and shared by every replica, or a restart would accept it again. "+
-				"Planning stays available")
+	} else {
+		if platformAPI != nil && len(planTokenKey) > 0 {
+			log.Warn("plan_approvals.disabled",
+				"tool", basetools.ResourcesApplyToolName,
+				"note", "CONVERSATION_STORE_URL not set — applying plans is disabled: a spent approval "+
+					"must be recorded durably and shared by every replica, or a restart would accept it again. "+
+					"Planning stays available")
+		}
+		log.Warn("confirmed_sends.disabled",
+			"note", "CONVERSATION_STORE_URL not set — sending feedback and security reports is disabled: a "+
+				"person's yes must be recorded durably and shared by every replica, or the same text could be "+
+				"sent twice. Drafting stays available")
 	}
 
 	// The Composed half of the status feedback loop, wired only when there is a

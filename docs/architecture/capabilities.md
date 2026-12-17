@@ -100,6 +100,9 @@ ledger for 30 days: the reply to a send can quote what was sent, and "ok
 thanks" to that reads as a yes. Without a stored conversation and that ledger
 these tools can only draft.
 
+This relies on clients showing a reply as it was stored. A client that shortened
+or rewrote a reply would let a person say yes to words they didn't see.
+
 ## Composition
 
 Given the documents a project is entitled to, Patch builds that project's

@@ -34,15 +34,23 @@ type confirmedSend struct {
 	// mustMention are yes/no arguments that change what happens to the person,
 	// with a word the reply has to contain when one is true.
 	mustMention map[string]string
+	// same are the arguments that make two sends the same one. They leave out
+	// the optional ones, so dropping or adding a detail isn't a way to send
+	// something twice.
+	same []string
 }
 
 // confirmedSends are the provider tools this runtime holds to a person's yes.
 // Both send something in the person's name that can't be taken back.
 var confirmedSends = map[string]confirmedSend{
-	"feedback__submit": {shown: []string{"title", "body"}},
+	"feedback__submit": {
+		shown: []string{"title", "body"},
+		same:  []string{"title", "body"},
+	},
 	"security__report": {
 		shown:       []string{"title", "description", "affected", "stepsToReproduce", "impact", "creditName", "creditURL"},
 		mustMention: map[string]string{"creditPublicly": "credit"},
+		same:        []string{"title", "description"},
 	},
 }
 
@@ -154,6 +162,13 @@ func (t *confirmedSendTool) Definition() agentcore.ToolDefinition {
 		return def
 	}
 	schema["properties"] = trimmed
+	var required []string
+	if json.Unmarshal(schema["required"], &required) == nil && slices.Contains(required, confirmTokenField) {
+		required = slices.DeleteFunc(required, func(name string) bool { return name == confirmTokenField })
+		if schema["required"], err = json.Marshal(required); err != nil {
+			return def
+		}
+	}
 	if out, err := json.Marshal(schema); err == nil {
 		def.InputSchema = out
 	}
@@ -274,12 +289,12 @@ func (t *confirmedSendTool) notConfirmed(ctx context.Context, args map[string]js
 // confirmationKey names this text in this conversation in the approvals
 // ledger. The reply it was shown in isn't part of it: the reply to a send can
 // quote what was sent, and "ok thanks" to that reads as a yes. The words are
-// taken as they are compared, so the same text spaced or marked up
+// taken as they are compared, so the same text spaced, escaped or marked up
 // differently is still the same text.
 func (t *confirmedSendTool) confirmationKey(args map[string]json.RawMessage) string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "%s\x00", t.params.ContextID)
-	for _, field := range t.send.shown {
+	for _, field := range t.send.same {
 		var value string
 		_ = json.Unmarshal(args[field], &value)
 		_, _ = fmt.Fprintf(h, "%s\x00%s\x00", field, comparable(value))
