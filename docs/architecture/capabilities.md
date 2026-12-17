@@ -77,6 +77,27 @@ A plan can also carry several manifests and order them, so a change that spans
 services is one plan. A first deployment that needs a network from another
 service is shown once and agreed once.
 
+### Sending something for the person
+
+Feedback (`feedback__submit`) and security reports (`security__report`) go to
+somebody else in the person's name and can't be taken back, but they aren't
+resources with a plan. Their provider has two steps of its own, a draft that
+returns a token and a send that needs it, and that alone stops nothing: the
+model could do both in one turn. So Patch keeps the token to itself
+(`internal/agent/send_confirmation.go`) and sends only when both of these hold,
+checked against what it stored and received and not against anything the model
+says:
+
+- **The person's message is a plain yes and nothing else.** The accepted words
+  are a fixed list. "Yes, but change the title" and "should I?" aren't on it.
+- **The reply just before it shows the draft word for word.** That is the last
+  message stored in the conversation, with markdown ignored. A reply that was
+  cut off, or a digest of older messages, doesn't count.
+
+Anything else is another draft, with a note to the model on what to do next. A
+yes is recorded in the approvals ledger and sends once. Without a stored
+conversation these tools can only draft.
+
 ## Composition
 
 Given the documents a project is entitled to, Patch builds that project's
