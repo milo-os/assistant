@@ -140,9 +140,19 @@ type confirmedSendTool struct {
 // confirmationNote replaces the provider's own account of the two calls,
 // which tells the model to hand back a token it is never given here.
 const confirmationNote = "\n\nHow sending works in this conversation: calling this returns a draft and sends nothing. " +
+	"Call it for every draft, and again whenever the text changes, instead of writing a draft yourself: its answer can " +
+	"hold more the person should see, such as posts that already ask for the same thing. " +
 	"Show the person every part of the draft word for word, ask whether to send it, and stop. When their next " +
 	"message is a plain yes, such as \"Yes, send it\", call this again with exactly the same text and it is sent. " +
-	"You are never given a confirmToken, and nothing you pass can stand in for the person's yes."
+	"You are never given a confirmToken, and nothing you pass can stand in for the person's yes. " +
+	"Once it is sent it is finished: \"ok\" or \"thanks\" after that isn't a request to send it again."
+
+// alreadySentNote answers a call with a text this conversation has sent. A
+// conversation keeps no tool results, so without it the model can decide it
+// only claimed to send something, and tell the person so.
+const alreadySentNote = "This exact text was already sent from this conversation, so nothing was sent just now and nothing is pending. " +
+	"If the person asks, tell them it was sent. Don't draft it or ask about it again. Only if you told them that sending failed: " +
+	"it may still have arrived, so they should check what they have sent before sending it from a new conversation."
 
 // Definition is the provider's, without the confirm token argument.
 func (t *confirmedSendTool) Definition() agentcore.ToolDefinition {
@@ -187,6 +197,12 @@ func (t *confirmedSendTool) Execute(ctx context.Context, input json.RawMessage) 
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.store != nil {
+		// Only to say so: a lookup that fails leaves it to Consume below.
+		if sent, err := t.store.Consumed(ctx, t.params.ProjectName, t.confirmationKey(args)); err == nil && sent {
+			return encodeResult(map[string]any{"alreadySent": true, "next": alreadySentNote})
+		}
+	}
 	draft, err := t.call(ctx, args)
 	if err != nil {
 		return "", err
@@ -218,6 +234,7 @@ func (t *confirmedSendTool) Execute(ctx context.Context, input json.RawMessage) 
 		return "", fmt.Errorf("sending failed, and it may or may not have arrived. Check what the person has already sent before drafting again: %w", err)
 	}
 	delete(result, confirmTokenField)
+	result["next"] = "It is sent, and this is finished. Tell the person so, with its name."
 	return encodeResult(result)
 }
 

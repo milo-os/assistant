@@ -139,6 +139,18 @@ func (s *PostgresStore) pruneIfDue(ctx context.Context) {
 	}
 }
 
+// Consumed goes by the same rows as Consume, so a row past its retention that
+// hasn't been pruned yet still counts for both.
+func (s *PostgresStore) Consumed(ctx context.Context, project, planToken string) (bool, error) {
+	key := MakeKey(project, planToken)
+	var consumed bool
+	if err := s.pool.QueryRow(ctx, fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM %s
+		WHERE project = $1 AND plan_hash = $2)`, s.ledger.table), key.Project, key.Plan[:]).Scan(&consumed); err != nil {
+		return false, fmt.Errorf("look up %s: %w", s.ledger.table, err)
+	}
+	return consumed, nil
+}
+
 func (s *PostgresStore) Release(ctx context.Context, project, planToken string) error {
 	key := MakeKey(project, planToken)
 	if _, err := s.pool.Exec(ctx, fmt.Sprintf(`DELETE FROM %s

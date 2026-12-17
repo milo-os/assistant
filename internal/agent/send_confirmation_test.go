@@ -126,6 +126,20 @@ func (c *chat) wantDraft(tool agentcore.Tool, input json.RawMessage, why string)
 	}
 }
 
+// wantAlreadySent checks a call is told the text went out before, without
+// asking the provider for anything.
+func (c *chat) wantAlreadySent(tool agentcore.Tool, input json.RawMessage) {
+	c.t.Helper()
+	sent, calls := len(c.tool.sent), c.tool.calls
+	out, err := tool.Execute(context.Background(), input)
+	if err != nil || !strings.Contains(out, `"alreadySent": true`) || strings.Contains(out, "Nothing has been sent") {
+		c.t.Errorf("out %s, err %v; want to hear it was already sent", out, err)
+	}
+	if len(c.tool.sent) != sent || c.tool.calls != calls {
+		c.t.Errorf("the provider was called again")
+	}
+}
+
 func TestAYesSendsExactlyWhatWasShownOnce(t *testing.T) {
 	forEachHistoryStore(t, func(t *testing.T, store statusStore) {
 		c := newChat(t, store, "feedback__submit")
@@ -134,7 +148,7 @@ func TestAYesSendsExactlyWhatWasShownOnce(t *testing.T) {
 
 		tool := c.says("Yes, send it as written.")
 		out, err := tool.Execute(context.Background(), slackArgs(""))
-		if err != nil || !strings.Contains(out, "sub-1") || strings.Contains(out, "token") {
+		if err != nil || !strings.Contains(out, "sub-1") || !strings.Contains(out, "this is finished") || strings.Contains(out, "token") {
 			t.Fatalf("out %s, err %v", out, err)
 		}
 		if len(c.tool.sent) != 1 || c.tool.sent[0]["title"] != slackTitle || c.tool.sent[0]["body"] != slackBody {
@@ -142,10 +156,10 @@ func TestAYesSendsExactlyWhatWasShownOnce(t *testing.T) {
 		}
 		// The same yes again: in this turn, and delivered again by a client
 		// or to another replica before the turn is stored.
-		c.wantDraft(tool, slackArgs(""), "it was used")
-		if _, err := c.says("Yes, send it as written.").Execute(context.Background(), slackArgs("")); err == nil || !strings.Contains(err.Error(), "already sent") {
-			t.Errorf("a repeated yes: %v", err)
-		}
+		c.wantAlreadySent(tool, slackArgs(""))
+		c.wantAlreadySent(c.says("Yes, send it as written."), slackArgs(""))
+		// Nor does it count for another text in the same turn.
+		c.wantDraft(tool, json.RawMessage(`{"title":"Slack alerts for failed deploys","body":"And email."}`), "it was used")
 		if len(c.tool.sent) != 1 {
 			t.Fatalf("sent %d times", len(c.tool.sent))
 		}
@@ -167,14 +181,14 @@ func TestTheSameTextIsSentOncePerConversation(t *testing.T) {
 		// The same words, quoted back or spaced and marked up differently.
 		spaced := json.RawMessage(`{"title":"  **Slack alerts** for failed deploys","body":"Tell my team in Slack when a deploy fails & link to the \"logs\". DATABASE_URL was missing. "}`)
 		for message, input := range map[string]json.RawMessage{"ok thanks": slackArgs(""), "great, ok": slackArgs(""), "Yes": spaced} {
-			err := send(message, "Sent! I filed: "+shownWell, input)
-			if err == nil || !strings.Contains(err.Error(), "already") {
-				t.Errorf("%q after it was sent: err = %v", message, err)
-			}
+			c.replied("yes", "Sent! I filed: "+shownWell, history.TurnCompleted)
+			c.wantAlreadySent(c.says(message), input)
 		}
 		if len(c.tool.sent) != 1 {
 			t.Fatalf("sent %d times, want once", len(c.tool.sent))
 		}
+		// Asking about it, without a yes, gets the same answer.
+		c.wantAlreadySent(c.says("did that go through"), slackArgs(""))
 		// Something else in the same conversation is its own yes.
 		if err := send("yes", "**Title:** Email alerts\n\nAlso by email.\n\nSend it?", json.RawMessage(`{"title":"Email alerts","body":"Also by email."}`)); err != nil || len(c.tool.sent) != 2 {
 			t.Errorf("a second text: err %v, sent %d", err, len(c.tool.sent))
@@ -285,14 +299,17 @@ func TestLeavingADetailOutIsntAnotherReport(t *testing.T) {
 		`{"title":"Tokens leak","description":"One project reads another's.","affected":"connectors","creditPublicly":false}`,
 		`{"title":"Tokens leak","description":"One project reads another\u0027s.","affected":"connectors","creditPublicly":true,"creditName":"Ada"}`,
 	} {
-		if _, err := c.says("ok thanks").Execute(context.Background(), json.RawMessage(less)); err == nil || !strings.Contains(err.Error(), "already sent") {
-			t.Errorf("%s: err = %v", less, err)
-		}
+		c.wantAlreadySent(c.says("ok thanks"), json.RawMessage(less))
 	}
 	if len(c.tool.sent) != 1 {
 		t.Errorf("filed %d times", len(c.tool.sent))
 	}
 }
+
+// racingLedger is one another replica wins every race for.
+type racingLedger struct{ execapproval.Store }
+
+func (racingLedger) Consume(context.Context, string, string) (bool, error) { return false, nil }
 
 func TestAFailedSendIsNotTriedAgainOnTheSameYes(t *testing.T) {
 	c := newChat(t, history.NewMemoryStore(), "feedback__submit")
@@ -303,7 +320,13 @@ func TestAFailedSendIsNotTriedAgainOnTheSameYes(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	c.tool.failSend = nil
-	c.wantDraft(tool, slackArgs(""), "it was used")
+	c.wantAlreadySent(tool, slackArgs(""))
+
+	// Another replica can record the same yes after this one looked.
+	c.ledger = racingLedger{execapproval.NewMemoryStore()}
+	if _, err := c.says("yes").Execute(context.Background(), slackArgs("")); err == nil || !strings.Contains(err.Error(), "already sent") {
+		t.Errorf("err = %v", err)
+	}
 
 	// An approval that can't be recorded isn't accepted.
 	c.ledger = failingApprovalStore{}
@@ -321,7 +344,7 @@ func TestTheModelIsNotOfferedAToken(t *testing.T) {
 	if strings.Contains(string(def.InputSchema), confirmTokenField) || !strings.Contains(string(def.InputSchema), `"body"`) || !strings.Contains(string(def.InputSchema), `"required":["title"]`) {
 		t.Errorf("schema = %s", def.InputSchema)
 	}
-	if !strings.HasPrefix(def.Description, "Send it.") || !strings.Contains(def.Description, "plain yes") {
+	if !strings.HasPrefix(def.Description, "Send it.") || !strings.Contains(def.Description, "plain yes") || !strings.Contains(def.Description, "Call it for every draft") {
 		t.Errorf("description = %s", def.Description)
 	}
 	// Every other tool is left alone.
