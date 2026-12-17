@@ -266,8 +266,9 @@ func New(deps Deps) *Conversation {
 type Params struct {
 	// UserText is the user's message.
 	UserText string
-	// ApprovalText is eligible for exact exec approval only when it came
-	// unchanged from one authenticated user text field or A2A text part.
+	// ApprovalText is eligible for exact exec approval, and as a yes to
+	// sending a draft (see gateConfirmedSends), only when it came unchanged
+	// from one authenticated user text field or A2A text part.
 	ApprovalText string
 	// ProjectName scopes capabilities and metering. Empty disables metering.
 	ProjectName string
@@ -487,6 +488,7 @@ func (c *Conversation) Run(ctx context.Context, params Params) *Stream {
 		model = &approvedPlanModel{inner: model, approval: *a}
 	}
 	gatedTools = gateApplyTool(gatedTools, params, c.deps.PlanApprovals)
+	gatedTools = gateConfirmedSends(gatedTools, params, c.deps.History, c.deps.PlanApprovals)
 	gatedTools = withChoiceTool(gatedTools, params.Surface)
 	inner := agentcore.Run(turnCtx, agentcore.LoopOptions{
 		Model:           model,

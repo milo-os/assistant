@@ -104,6 +104,9 @@ func TestNewRunner_WarnsThatAppliesAreOffWithoutAStore(t *testing.T) {
 		!strings.Contains(out, "tool=resources_apply") || !strings.Contains(out, "CONVERSATION_STORE_URL not set") {
 		t.Fatalf("boot did not warn that applies are disabled:\n%s", out)
 	}
+	if !strings.Contains(out, "level=WARN msg=confirmed_sends.disabled") {
+		t.Fatalf("boot did not warn that sending feedback is disabled:\n%s", out)
+	}
 }
 
 // recordingSink captures the tool lifecycle callbacks the runner makes.
