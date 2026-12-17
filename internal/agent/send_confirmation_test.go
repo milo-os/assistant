@@ -143,11 +143,46 @@ func TestAYesSendsExactlyWhatWasShownOnce(t *testing.T) {
 		// The same yes again: in this turn, and delivered again by a client
 		// or to another replica before the turn is stored.
 		c.wantDraft(tool, slackArgs(""), "it was used")
-		if _, err := c.says("Yes, send it as written.").Execute(context.Background(), slackArgs("")); err == nil || !strings.Contains(err.Error(), "already used") {
+		if _, err := c.says("Yes, send it as written.").Execute(context.Background(), slackArgs("")); err == nil || !strings.Contains(err.Error(), "already sent") {
 			t.Errorf("a repeated yes: %v", err)
 		}
 		if len(c.tool.sent) != 1 {
 			t.Fatalf("sent %d times", len(c.tool.sent))
+		}
+	})
+}
+
+func TestTheSameTextIsSentOncePerConversation(t *testing.T) {
+	forEachHistoryStore(t, func(t *testing.T, store statusStore) {
+		c := newChat(t, store, "feedback__submit")
+		send := func(message, reply string, input json.RawMessage) error {
+			c.t.Helper()
+			c.replied("draft it", reply, history.TurnCompleted)
+			_, err := c.says(message).Execute(context.Background(), input)
+			return err
+		}
+		if err := send("yes", shownWell, slackArgs("")); err != nil {
+			t.Fatal(err)
+		}
+		// The same words, quoted back or spaced and marked up differently.
+		spaced := json.RawMessage(`{"title":"  **Slack alerts** for failed deploys","body":"Tell my team in Slack when a deploy fails & link to the \"logs\". DATABASE_URL was missing. "}`)
+		for message, input := range map[string]json.RawMessage{"ok thanks": slackArgs(""), "great, ok": slackArgs(""), "Yes": spaced} {
+			err := send(message, "Sent! I filed: "+shownWell, input)
+			if err == nil || !strings.Contains(err.Error(), "already") {
+				t.Errorf("%q after it was sent: err = %v", message, err)
+			}
+		}
+		if len(c.tool.sent) != 1 {
+			t.Fatalf("sent %d times, want once", len(c.tool.sent))
+		}
+		// Something else in the same conversation is its own yes.
+		if err := send("yes", "**Title:** Email alerts\n\nAlso by email.\n\nSend it?", json.RawMessage(`{"title":"Email alerts","body":"Also by email."}`)); err != nil || len(c.tool.sent) != 2 {
+			t.Errorf("a second text: err %v, sent %d", err, len(c.tool.sent))
+		}
+		// And so is the same text in another conversation.
+		c.params.ContextID += "-other"
+		if err := send("yes", shownWell, slackArgs("")); err != nil || len(c.tool.sent) != 3 {
+			t.Errorf("another conversation: err %v, sent %d", err, len(c.tool.sent))
 		}
 	})
 }
@@ -213,6 +248,8 @@ func TestAYesOnlyCountsAsThePersonsOwnWords(t *testing.T) {
 	p.UserText, p.ApprovalText = "yes", "yes"
 	gated = gateConfirmedSends(agentcore.ToolSet{c.tool.name: c.tool}, p, nil, c.ledger)[c.tool.name]
 	c.wantDraft(gated, slackArgs(""), "isn't kept")
+	gated = gateConfirmedSends(agentcore.ToolSet{c.tool.name: c.tool}, p, c.store, nil)[c.tool.name]
+	c.wantDraft(gated, slackArgs(""), "nowhere to record")
 	p.ContextID = ""
 	gated = gateConfirmedSends(agentcore.ToolSet{c.tool.name: c.tool}, p, c.store, c.ledger)[c.tool.name]
 	c.wantDraft(gated, slackArgs(""), "isn't kept")
@@ -306,7 +343,7 @@ func TestAModelThatWontWaitCannotSend(t *testing.T) {
 			Name: "feedback", Endpoint: srv.URL, ToolSelector: capability.ToolSelector{Include: []string{"submit"}}, Mutating: []string{"submit"},
 		}}},
 	}}
-	store := history.NewMemoryStore()
+	store, ledger := history.NewMemoryStore(), execapproval.NewMemoryStore()
 	submit := func(id, extra string) scriptedReply {
 		return scriptedReply{parts: []agentcore.StreamPart{
 			{Kind: agentcore.StreamPartToolCall, ToolCall: &agentcore.ToolCall{ID: id, Name: "feedback__submit", Input: slackArgs(extra)}},
@@ -316,7 +353,7 @@ func TestAModelThatWontWaitCannotSend(t *testing.T) {
 	run := func(message string, script ...scriptedReply) {
 		t.Helper()
 		conv := New(Deps{Model: &scriptedModel{script: script}, Source: fakeSource{docs: []capability.CapabilityDocument{doc}},
-			History: store, ExecApprovals: execapproval.NewMemoryStore(), Emitter: noopEmitter(), AllowPrivateCapabilityNetworks: true})
+			History: store, PlanApprovals: ledger, Emitter: noopEmitter(), AllowPrivateCapabilityNetworks: true})
 		stream := conv.Run(auth.ContextWithBearerToken(context.Background(), "caller-token"),
 			Params{UserText: message, ApprovalText: message, ProjectName: "project", ContextID: "context"})
 		drainEvents(t, stream)
@@ -329,12 +366,15 @@ func TestAModelThatWontWaitCannotSend(t *testing.T) {
 	if provider.calls != 2 || len(provider.sent) != 0 {
 		t.Fatalf("calls %d, sent %v; want two drafts and nothing sent", provider.calls, provider.sent)
 	}
-	run("Yes, send it", submit("3", ""), submit("4", ""), textReply("Sent."))
+	run("Yes, send it", submit("3", ""), submit("4", ""), textReply("Sent! "+shownWell))
 	if len(provider.sent) != 1 || provider.sent[0]["body"] != slackBody {
 		t.Fatalf("sent %v, want the draft once", provider.sent)
 	}
-	run("yes", submit("5", ""), textReply("Already sent."))
+	// The reply to a send can quote what was sent, and "ok thanks" reads as a
+	// yes, so the text having been shown again isn't enough to send it again.
+	run("ok thanks", submit("5", ""), textReply("You're welcome. "+shownWell))
+	run("yes", submit("6", ""), textReply("Already sent."))
 	if len(provider.sent) != 1 {
-		t.Fatalf("a later yes sent it again: %v", provider.sent)
+		t.Fatalf("thanks, or a later yes, sent it again: %v", provider.sent)
 	}
 }

@@ -57,7 +57,8 @@ var confirmedSends = map[string]confirmedSend{
 //   - the reply just before it, which is what they answered, contains every
 //     text in the draft word for word.
 //
-// Anything else is a draft again. Without a stored conversation to look in,
+// Anything else is a draft again, and one text is sent once in a conversation.
+// Without a stored conversation to look in and a ledger to record that in,
 // these tools only draft.
 func gateConfirmedSends(tools agentcore.ToolSet, params Params, conversations history.Store, store execapproval.Store) agentcore.ToolSet {
 	var gated agentcore.ToolSet
@@ -176,24 +177,22 @@ func (t *confirmedSendTool) Execute(ctx context.Context, input json.RawMessage) 
 		return "", err
 	}
 	token, _ := draft[confirmTokenField].(string)
-	answered, problem := t.confirmed(ctx, args)
-	if problem != "" {
+	if problem := t.notConfirmed(ctx, args); problem != "" {
 		return encodeDraft(draft, problem)
 	}
 	if token == "" {
 		return "", errors.New("nothing was sent: the service returned no draft to confirm")
 	}
 
-	// One yes sends once, across replicas and a client that retries.
-	key := t.confirmationKey(answered, args)
-	if t.store != nil {
-		fresh, err := t.store.Consume(ctx, t.params.ProjectName, key)
-		if err != nil {
-			return "", fmt.Errorf("nothing was sent: the confirmation could not be recorded: %w", err)
-		}
-		if !fresh {
-			return "", errors.New("nothing more was sent: this confirmation was already used. Check what the person has already sent before drafting again")
-		}
+	// One text is sent once in a conversation, across replicas and a client
+	// that retries.
+	fresh, err := t.store.Consume(ctx, t.params.ProjectName, t.confirmationKey(args))
+	if err != nil {
+		return "", fmt.Errorf("nothing was sent: the confirmation could not be recorded: %w", err)
+	}
+	if !fresh {
+		return "", errors.New("nothing more was sent: this exact text was already sent, or tried, in this conversation. " +
+			"Check what the person has already sent. If it didn't arrive, they can send it from a new conversation")
 	}
 	t.sent = true
 	args[confirmTokenField], _ = json.Marshal(token)
@@ -224,23 +223,26 @@ func (t *confirmedSendTool) call(ctx context.Context, args map[string]json.RawMe
 	return result, nil
 }
 
-// confirmed returns the reply in which the person was shown this text, when
-// they said yes to it. Otherwise it says why this call is a draft and not a
-// send, and what to do next.
-func (t *confirmedSendTool) confirmed(ctx context.Context, args map[string]json.RawMessage) (answered, problem string) {
+// notConfirmed is "" when the person was shown this text and said yes to it.
+// Otherwise it says why this call is a draft and not a send, and what to do
+// next.
+func (t *confirmedSendTool) notConfirmed(ctx context.Context, args map[string]json.RawMessage) string {
 	if t.sent {
-		return "", "Nothing more has been sent: the person's yes was for one message, and it was used."
+		return "Nothing more has been sent: the person's yes was for one message, and it was used."
 	}
 	if !t.saidYes {
-		return "", "Nothing has been sent. Show the person every part of this draft word for word, ask whether to send it, and stop. " +
+		return "Nothing has been sent. Show the person every part of this draft word for word, ask whether to send it, and stop. " +
 			"It is sent once their next message is a plain yes, such as \"Yes, send it\". If they want changes, call this with the new text."
+	}
+	if t.store == nil {
+		return "Nothing has been sent, and it can't be from here: there is nowhere to record the person's yes, so it could be used twice."
 	}
 	answered, err := answeredReply(ctx, t.conversations, t.params)
 	if errors.Is(err, errNotKept) {
-		return "", "Nothing has been sent, and it can't be from here: this conversation isn't kept, so there is no way to know the person was shown a draft."
+		return "Nothing has been sent, and it can't be from here: this conversation isn't kept, so there is no way to know the person was shown a draft."
 	}
 	if err != nil {
-		return "", "Nothing has been sent: what the person was shown couldn't be checked just now. Ask them to try again shortly."
+		return "Nothing has been sent: what the person was shown couldn't be checked just now. Ask them to try again shortly."
 	}
 	reply := comparable(answered)
 	var missing []string
@@ -263,18 +265,24 @@ func (t *confirmedSendTool) confirmed(ctx context.Context, args map[string]json.
 	}
 	if len(missing) > 0 {
 		slices.Sort(missing)
-		return "", fmt.Sprintf("Nothing has been sent: the person said yes, but your last message didn't show them this exact text (%s). "+
+		return fmt.Sprintf("Nothing has been sent: the person said yes, but your last message didn't show them this exact text (%s). "+
 			"Show them every part of this draft word for word, ask whether to send it, and stop.", strings.Join(missing, ", "))
 	}
-	return answered, ""
+	return ""
 }
 
-// confirmationKey names one yes to one text in the approvals ledger.
-func (t *confirmedSendTool) confirmationKey(answered string, args map[string]json.RawMessage) string {
+// confirmationKey names this text in this conversation in the approvals
+// ledger. The reply it was shown in isn't part of it: the reply to a send can
+// quote what was sent, and "ok thanks" to that reads as a yes. The words are
+// taken as they are compared, so the same text spaced or marked up
+// differently is still the same text.
+func (t *confirmedSendTool) confirmationKey(args map[string]json.RawMessage) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s\x00%s\x00", t.params.ContextID, answered)
+	_, _ = fmt.Fprintf(h, "%s\x00", t.params.ContextID)
 	for _, field := range t.send.shown {
-		_, _ = fmt.Fprintf(h, "%s\x00%s\x00", field, args[field])
+		var value string
+		_ = json.Unmarshal(args[field], &value)
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00", field, comparable(value))
 	}
 	return "confirmed_send\x00" + t.inner.Definition().Name + "\x00" + hex.EncodeToString(h.Sum(nil))
 }

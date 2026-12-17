@@ -488,7 +488,7 @@ func (c *Conversation) Run(ctx context.Context, params Params) *Stream {
 		model = &approvedPlanModel{inner: model, approval: *a}
 	}
 	gatedTools = gateApplyTool(gatedTools, params, c.deps.PlanApprovals)
-	gatedTools = gateConfirmedSends(gatedTools, params, c.deps.History, c.deps.ExecApprovals)
+	gatedTools = gateConfirmedSends(gatedTools, params, c.deps.History, c.deps.PlanApprovals)
 	gatedTools = withChoiceTool(gatedTools, params.Surface)
 	inner := agentcore.Run(turnCtx, agentcore.LoopOptions{
 		Model:           model,

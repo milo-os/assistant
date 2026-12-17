@@ -94,9 +94,11 @@ says:
   message stored in the conversation, with markdown ignored. A reply that was
   cut off, or a digest of older messages, doesn't count.
 
-Anything else is another draft, with a note to the model on what to do next. A
-yes is recorded in the approvals ledger and sends once. Without a stored
-conversation these tools can only draft.
+Anything else is another draft, with a note to the model on what to do next.
+The same text is sent once in a conversation, recorded in the plan approvals
+ledger for 30 days: the reply to a send can quote what was sent, and "ok
+thanks" to that reads as a yes. Without a stored conversation and that ledger
+these tools can only draft.
 
 ## Composition
 
