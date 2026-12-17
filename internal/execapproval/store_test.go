@@ -236,15 +236,27 @@ func testRelease(t *testing.T, store Store) {
 	t.Helper()
 	ctx := context.Background()
 	project := fmt.Sprintf("exec-approval-release-%d", time.Now().UnixNano())
+	consumed := func(want bool) {
+		t.Helper()
+		if got, err := store.Consumed(ctx, project, "plan"); err != nil || got != want {
+			t.Fatalf("consumed = %v, %v; want %v", got, err, want)
+		}
+	}
+	consumed(false)
 	if err := store.Release(ctx, project, "never-consumed"); err != nil {
 		t.Fatalf("release of an unconsumed approval: %v", err)
 	}
 	if used, err := store.Consume(ctx, project, "plan"); err != nil || !used {
 		t.Fatalf("first consume: used=%v err=%v", used, err)
 	}
+	consumed(true)
+	if got, err := store.Consumed(ctx, project+"-other", "plan"); err != nil || got {
+		t.Fatalf("another project: consumed = %v, %v", got, err)
+	}
 	if err := store.Release(ctx, project, "plan"); err != nil {
 		t.Fatalf("release: %v", err)
 	}
+	consumed(false)
 	if used, err := store.Consume(ctx, project, "plan"); err != nil || !used {
 		t.Fatalf("consume after release: used=%v err=%v", used, err)
 	}
