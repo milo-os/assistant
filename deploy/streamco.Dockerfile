@@ -9,7 +9,7 @@
 # (@modelcontextprotocol/sdk, zod) are pure JS, so copying them in is
 # arch-independent. Served on 7810; the gateway MCPRoute fronts it and enforces
 # the reviewed tool allow-list (streams_delete excluded).
-FROM node:26-slim
+FROM node:26.15.1-slim@sha256:733cc443cf6497f7bbaa3e522c0367f36a806b53713eae68cbc28bfbc5e8849b
 WORKDIR /app
 COPY . .
 ENV STREAMCO_HOST=0.0.0.0 \
