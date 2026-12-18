@@ -3,6 +3,7 @@ package crdsource
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/milo-os/assistant/internal/capability"
 	capv1alpha1 "github.com/milo-os/assistant/pkg/apis/capabilities/v1alpha1"
 )
 
@@ -225,11 +227,14 @@ func TestDocumentsReturnsEmptyWhenNothingCachedAndFetchFails(t *testing.T) {
 	s := newSource(t, fake.URL, clk, nil)
 
 	docs, err := s.Documents(context.Background(), "acme")
-	if err != nil {
-		t.Fatalf("want a degrade, got error: %v", err)
+	if !errors.Is(err, capability.ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable so the turn can say its services didn't load, got %v", err)
 	}
 	if len(docs) != 0 {
 		t.Fatalf("want no documents, got %d", len(docs))
+	}
+	if got := fake.calls.Load(); got != 1 {
+		t.Fatalf("a 403 is not worth retrying, want 1 LIST, got %d", got)
 	}
 }
 
@@ -354,8 +359,8 @@ func TestFetchTimesOut(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if docs, err := s.Documents(context.Background(), "acme"); err != nil || len(docs) != 0 {
-			t.Errorf("timeout must degrade to empty, got %d docs err=%v", len(docs), err)
+		if docs, err := s.Documents(context.Background(), "acme"); !errors.Is(err, capability.ErrUnavailable) || len(docs) != 0 {
+			t.Errorf("timeout must degrade to empty and unavailable, got %d docs err=%v", len(docs), err)
 		}
 	}()
 	select {
@@ -368,5 +373,138 @@ func TestFetchTimesOut(t *testing.T) {
 func TestNewRequiresAPIURL(t *testing.T) {
 	if _, err := New(Config{}); err == nil {
 		t.Fatal("want an error when APIURL is unset")
+	}
+}
+
+// notReady answers 429 the way a project control plane does while its storage
+// is starting: a Status body with retryAfterSeconds.
+func notReady(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusTooManyRequests)
+	fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"storage is (re)initializing","reason":"TooManyRequests","details":{"retryAfterSeconds":1},"code":429}`)
+}
+
+// fakeSleep advances clk instead of waiting, and records each wait.
+func fakeSleep(clk *clock, waits *[]time.Duration) func(context.Context, time.Duration) error {
+	return func(ctx context.Context, d time.Duration) error {
+		*waits = append(*waits, d)
+		clk.advance(d)
+		return ctx.Err()
+	}
+}
+
+// A control plane that is still starting answers 429 for a second or two. The
+// lookup waits as asked and tries again, so the first message to a quiet
+// project still gets its services (assistant#235).
+func TestNotReadyIsRetried(t *testing.T) {
+	fake := newFakeControlPlane(t, nil)
+	fake.handle = func(w http.ResponseWriter, r *http.Request) {
+		if fake.calls.Load() <= 2 {
+			notReady(w)
+			return
+		}
+		fmt.Fprint(w, listBody(t, binding("b", "streaming.streamco.example")))
+	}
+	clk := &clock{t: time.Unix(1000, 0)}
+	var waits []time.Duration
+	s := newSource(t, fake.URL, clk, func(c *Config) { c.sleep = fakeSleep(clk, &waits) })
+
+	docs, err := s.Documents(context.Background(), "acme")
+	if err != nil {
+		t.Fatalf("Documents: %v", err)
+	}
+	if len(docs) != 1 {
+		t.Fatalf("want the binding once the control plane is up, got %d documents", len(docs))
+	}
+	if got := fake.calls.Load(); got != 3 {
+		t.Fatalf("want 3 LISTs (two 429s, then the list), got %d", got)
+	}
+	if len(waits) != 2 || waits[0] != time.Second || waits[1] != time.Second {
+		t.Fatalf("want two waits of retryAfterSeconds (1s), got %v", waits)
+	}
+}
+
+// 503 is retried too, a Retry-After header is honoured, and no single wait is
+// longer than maxRetryWait whatever the server asks for.
+func TestRetryAfterHeaderIsCapped(t *testing.T) {
+	fake := newFakeControlPlane(t, nil)
+	fake.handle = func(w http.ResponseWriter, r *http.Request) {
+		if fake.calls.Load() == 1 {
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, listBody(t, binding("b", "streaming.streamco.example")))
+	}
+	clk := &clock{t: time.Unix(1000, 0)}
+	var waits []time.Duration
+	s := newSource(t, fake.URL, clk, func(c *Config) { c.sleep = fakeSleep(clk, &waits) })
+
+	if docs, err := s.Documents(context.Background(), "acme"); err != nil || len(docs) != 1 {
+		t.Fatalf("want 1 document after one retry, got %d err=%v", len(docs), err)
+	}
+	if len(waits) != 1 || waits[0] != maxRetryWait {
+		t.Fatalf("want one wait capped at %v, got %v", maxRetryWait, waits)
+	}
+}
+
+// A control plane that never comes up costs one retry budget, then the lookup
+// degrades and says the services are unavailable.
+func TestRetryStopsAtTheBudget(t *testing.T) {
+	fake := newFakeControlPlane(t, func(w http.ResponseWriter, r *http.Request) { notReady(w) })
+	clk := &clock{t: time.Unix(1000, 0)}
+	var waits []time.Duration
+	s := newSource(t, fake.URL, clk, func(c *Config) { c.sleep = fakeSleep(clk, &waits) })
+
+	docs, err := s.Documents(context.Background(), "acme")
+	if !errors.Is(err, capability.ErrUnavailable) || len(docs) != 0 {
+		t.Fatalf("want no documents and ErrUnavailable, got %d err=%v", len(docs), err)
+	}
+	var total time.Duration
+	for _, w := range waits {
+		total += w
+	}
+	if total > DefaultRetryBudget {
+		t.Fatalf("waited %v, more than the %v budget", total, DefaultRetryBudget)
+	}
+	if got, want := fake.calls.Load(), int64(len(waits)+1); got != want {
+		t.Fatalf("want one LIST per wait plus the first, got %d LISTs for %d waits", got, len(waits))
+	}
+	if len(waits) == 0 {
+		t.Fatal("a 429 was not retried at all")
+	}
+}
+
+// A negative budget turns retries off.
+func TestRetryCanBeDisabled(t *testing.T) {
+	fake := newFakeControlPlane(t, func(w http.ResponseWriter, r *http.Request) { notReady(w) })
+	clk := &clock{t: time.Unix(1000, 0)}
+	var waits []time.Duration
+	s := newSource(t, fake.URL, clk, func(c *Config) {
+		c.RetryBudget = -1
+		c.sleep = fakeSleep(clk, &waits)
+	})
+
+	if _, err := s.Documents(context.Background(), "acme"); !errors.Is(err, capability.ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	if got := fake.calls.Load(); got != 1 || len(waits) != 0 {
+		t.Fatalf("want 1 LIST and no waits, got %d LISTs and %v", got, waits)
+	}
+}
+
+// A cancelled turn stops waiting.
+func TestRetryStopsWhenTheTurnIsCancelled(t *testing.T) {
+	fake := newFakeControlPlane(t, func(w http.ResponseWriter, r *http.Request) { notReady(w) })
+	clk := &clock{t: time.Unix(1000, 0)}
+	s := newSource(t, fake.URL, clk, func(c *Config) {
+		c.sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	})
+
+	if _, err := s.Documents(context.Background(), "acme"); !errors.Is(err, capability.ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	if got := fake.calls.Load(); got != 1 {
+		t.Fatalf("want no LIST after the wait was cut short, got %d", got)
 	}
 }

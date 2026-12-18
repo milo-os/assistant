@@ -404,6 +404,15 @@ func TestWriteTimesOutAndIsRetriedOnTheNextTransition(t *testing.T) {
 	close(gate)
 	w.ObserveAccepted("acme", "b", 1, nil)
 	plane.waitForPatches(t, 2)
+	// The plane sees the PATCH before the writer has read the response and
+	// counted it, so wait for the count rather than read it straight away.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if testutil.ToFloat64(m.CapabilityStatusWriteTotal.WithLabelValues("ok")) == 1 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 	if got := testutil.ToFloat64(m.CapabilityStatusWriteTotal.WithLabelValues("ok")); got != 1 {
 		t.Fatalf("ok writes after retry: got %v, want 1", got)
 	}

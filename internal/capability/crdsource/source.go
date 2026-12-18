@@ -29,10 +29,12 @@ package crdsource
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +75,23 @@ const (
 	// must degrade (to stale, then to empty) within a budget a user can wait
 	// out, never stall the turn.
 	DefaultFetchTimeout = 5 * time.Second
+
+	// DefaultRetryBudget bounds how long a lookup keeps retrying a control
+	// plane that says "not yet" (429 or 503). The common case is a project
+	// whose control plane is starting after a quiet spell and answers 429
+	// "storage is (re)initializing" with retryAfterSeconds 1 for a second or
+	// two. Without the retry the first message to that project gets an
+	// assistant with no services (assistant#235). The budget is short because
+	// it is spent on a chat request's latency path; past it the lookup
+	// degrades exactly as any other failure does.
+	DefaultRetryBudget = 4 * time.Second
+
+	// maxRetryWait caps one wait between attempts, whatever the server asks
+	// for, so a large Retry-After costs one budget at most, not a stall.
+	maxRetryWait = time.Second
+
+	// defaultRetryWait is the wait when the server gives no Retry-After.
+	defaultRetryWait = 500 * time.Millisecond
 
 	// maxCacheEntries bounds cache memory, copying auth's maxSARCacheEntries
 	// rather than inventing a second policy: on overflow, expired entries are
@@ -140,6 +159,10 @@ type Config struct {
 
 	// Timeout bounds one LIST. Zero uses [DefaultFetchTimeout].
 	Timeout time.Duration
+	// RetryBudget bounds how long a 429 or 503 from the control plane is
+	// retried. Zero uses [DefaultRetryBudget]; a negative value disables
+	// retries.
+	RetryBudget time.Duration
 	// CacheTTL bounds how long a fetched entry is served fresh. Zero uses
 	// [DefaultCacheTTL]; a negative value disables caching entirely (every call
 	// round-trips and nothing is retained to serve stale).
@@ -173,6 +196,8 @@ type Config struct {
 	Transport http.RoundTripper
 	// now overrides the clock (tests). Nil uses time.Now.
 	now func() time.Time
+	// sleep overrides the wait between retries (tests). Nil waits on a timer.
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
 // Source is the CRD-backed [capability.Source].
@@ -186,6 +211,8 @@ type Source struct {
 	observer BindingObserver
 	cache    *documentCache
 	now      func() time.Time
+	retry    time.Duration
+	sleep    func(ctx context.Context, d time.Duration) error
 }
 
 // New builds the CRD capability source. It fails only on misconfiguration — a
@@ -225,6 +252,14 @@ func New(cfg Config) (*Source, error) {
 	if now == nil {
 		now = time.Now
 	}
+	retry := cfg.RetryBudget
+	if retry == 0 {
+		retry = DefaultRetryBudget
+	}
+	sleep := cfg.sleep
+	if sleep == nil {
+		sleep = sleepContext
+	}
 
 	return &Source{
 		baseURL:  strings.TrimRight(cfg.APIURL, "/"),
@@ -236,6 +271,8 @@ func New(cfg Config) (*Source, error) {
 		observer: cfg.Observer,
 		cache:    newDocumentCache(max),
 		now:      now,
+		retry:    retry,
+		sleep:    sleep,
 	}, nil
 }
 
@@ -251,8 +288,11 @@ func New(cfg Config) (*Source, error) {
 // entry has been evicted, or whose first-ever fetch failed — falls back to
 // empty.
 //
-// The error return is always nil, as with every other Source: a capability
-// outage degrades a chat, it never fails one.
+// A capability outage degrades a chat, it never fails one. The error return is
+// nil except in that last case, nothing retained and the fetch failed, where it
+// wraps [capability.ErrUnavailable]. The caller still goes ahead with no
+// documents; the error only lets it tell the assistant its services didn't
+// load, rather than leave it to tell the person something can't be done.
 func (s *Source) Documents(ctx context.Context, projectName string) ([]capability.CapabilityDocument, error) {
 	now := s.now()
 
@@ -262,7 +302,7 @@ func (s *Source) Documents(ctx context.Context, projectName string) ([]capabilit
 		return clone(entry.docs), nil
 	}
 
-	docs, err := s.fetch(ctx, projectName)
+	docs, err := s.fetchWithRetry(ctx, projectName)
 	if err != nil {
 		s.metrics.RecordCapabilityFetch("refresh_failed")
 		// Stale beats empty. An entry that has expired is still the last thing
@@ -281,7 +321,7 @@ func (s *Source) Documents(ctx context.Context, projectName string) ([]capabilit
 		s.logger.Warn("capability.crd.fetch_failed",
 			"projectName", projectName, "error", err.Error(),
 			"effect", "no capability documents for this turn (nothing cached to serve stale)")
-		return nil, nil
+		return nil, fmt.Errorf("%w: %w", capability.ErrUnavailable, err)
 	}
 
 	if len(docs) == 0 {
@@ -318,6 +358,76 @@ func (s *Source) listURL(projectName string) string {
 	gv := capv1alpha1.SchemeGroupVersion
 	return auth.ProjectControlPlaneURL(s.baseURL, projectName) +
 		fmt.Sprintf(listPathTemplate, gv.Group, gv.Version)
+}
+
+// fetchWithRetry is [Source.fetch], retried while the control plane answers
+// 429 or 503 and the retry budget lasts. Any other failure, or a "not yet"
+// whose wait would run past the budget, is returned as it is.
+func (s *Source) fetchWithRetry(ctx context.Context, projectName string) ([]capability.CapabilityDocument, error) {
+	deadline := s.now().Add(s.retry)
+	for attempt := 1; ; attempt++ {
+		docs, err := s.fetch(ctx, projectName)
+		var notYet *notReadyError
+		if err == nil || s.retry < 0 || !errors.As(err, &notYet) {
+			return docs, err
+		}
+		wait := notYet.retryAfter
+		if wait <= 0 {
+			wait = defaultRetryWait
+		}
+		wait = min(wait, maxRetryWait)
+		if s.now().Add(wait).After(deadline) {
+			return nil, err
+		}
+		s.logger.Info("capability.crd.retrying",
+			"projectName", projectName, "attempt", attempt,
+			"status", notYet.status, "waitSeconds", wait.Seconds())
+		s.metrics.RecordCapabilityFetch("retried")
+		if sleepErr := s.sleep(ctx, wait); sleepErr != nil {
+			return nil, err
+		}
+	}
+}
+
+// notReadyError is a LIST the control plane answered with 429 or 503: it is
+// up but not serving yet, so the same request is worth making again shortly.
+type notReadyError struct {
+	status     int
+	retryAfter time.Duration
+	err        error
+}
+
+func (e *notReadyError) Error() string { return e.err.Error() }
+func (e *notReadyError) Unwrap() error { return e.err }
+
+// retryAfter reads how long the server asked us to wait: the Retry-After
+// header in seconds, else a Status body's details.retryAfterSeconds. Zero
+// means it didn't say.
+func retryAfter(resp *http.Response, body []byte) time.Duration {
+	if secs, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	var status struct {
+		Details struct {
+			RetryAfterSeconds int `json:"retryAfterSeconds"`
+		} `json:"details"`
+	}
+	if json.Unmarshal(body, &status) == nil && status.Details.RetryAfterSeconds > 0 {
+		return time.Duration(status.Details.RetryAfterSeconds) * time.Second
+	}
+	return 0
+}
+
+// sleepContext waits for d, or until ctx is done.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // fetch performs one LIST and converts the result. Unlike [Source.Documents] it
@@ -365,8 +475,12 @@ func (s *Source) fetch(ctx context.Context, projectName string) (docs []capabili
 		// unanswered for a project, so the status and the endpoint both belong
 		// in the message: "no capabilities" and "not allowed to look" must not
 		// read the same in a log.
-		return nil, fmt.Errorf("LIST %s returned status %d: %s",
+		err := fmt.Errorf("LIST %s returned status %d: %s",
 			endpoint, resp.StatusCode, strings.TrimSpace(string(raw)))
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			return nil, &notReadyError{status: resp.StatusCode, retryAfter: retryAfter(resp, raw), err: err}
+		}
+		return nil, err
 	}
 
 	list, decErr := decodeList(raw)

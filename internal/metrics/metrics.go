@@ -64,7 +64,7 @@ type Metrics struct {
 	// logs, which already carry projectName on every capability line.
 
 	// CapabilityFetchTotal is assistant_capability_fetch_total, labeled by
-	// outcome (hit/miss/refresh_failed/stale_served/empty). One counter answers
+	// outcome (hit/miss/retried/refresh_failed/stale_served/empty). One counter answers
 	// both "is the cache working" and "is the control plane failing":
 	// stale_served is the alertable series — a nonzero rate means projects are
 	// running on configuration the control plane can no longer confirm.
@@ -138,7 +138,7 @@ func New() *Metrics {
 		}, []string{"outcome"}),
 		CapabilityFetchTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "assistant_capability_fetch_total",
-			Help: "Total capability-document lookups by outcome (hit/miss/refresh_failed/stale_served/empty).",
+			Help: "Total capability-document lookups by outcome (hit/miss/retried/refresh_failed/stale_served/empty).",
 		}, []string{"outcome"}),
 		CapabilityFetchDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "assistant_capability_fetch_duration_seconds",
@@ -231,9 +231,10 @@ func (m *Metrics) RecordGapReport(outcome string) {
 }
 
 // RecordCapabilityFetch counts one capability-document lookup under outcome
-// ("hit"/"miss"/"refresh_failed"/"stale_served"/"empty"). A single lookup can
-// record more than one: a failed refresh that falls back to a retained entry
-// records refresh_failed AND stale_served, because the two questions
+// ("hit"/"miss"/"retried"/"refresh_failed"/"stale_served"/"empty"). A single
+// lookup can record more than one: each wait for a control plane that
+// answered 429 or 503 records retried, and a failed refresh that falls back to
+// a retained entry records refresh_failed AND stale_served, because the two questions
 // ("is the control plane answering" and "are users on old config") have
 // different answers and different alerts.
 func (m *Metrics) RecordCapabilityFetch(outcome string) {

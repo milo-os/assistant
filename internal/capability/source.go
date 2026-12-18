@@ -2,6 +2,7 @@ package capability
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -14,6 +15,13 @@ type Source interface {
 	// Documents returns the capability documents entitling projectName.
 	Documents(ctx context.Context, projectName string) ([]CapabilityDocument, error)
 }
+
+// ErrUnavailable is wrapped by a [Source] that could not read a project's
+// documents and had nothing earlier to fall back on. It is not "this project
+// has no capabilities": the turn still goes ahead with the built-ins, but the
+// assistant is told its services didn't load, so it says so instead of telling
+// the person the thing they asked for can't be done.
+var ErrUnavailable = errors.New("capability documents unavailable")
 
 // FixtureSource is a [Source] backed by a JSON file of capability documents —
 // the output of a project-scoped export. The file path is injected (not read

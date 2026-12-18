@@ -400,7 +400,7 @@ func (c *Conversation) composeObserver(params Params) func(capability.Capability
 // Composition always happens; the MCP sessions are always closed and usage is
 // always metered (best-effort) when the stream finalizes.
 func (c *Conversation) Run(ctx context.Context, params Params) *Stream {
-	docs := c.loadDocuments(ctx, params)
+	docs, loaded := c.loadDocuments(ctx, params)
 
 	var (
 		mu          sync.Mutex
@@ -469,6 +469,9 @@ func (c *Conversation) Run(ctx context.Context, params Params) *Stream {
 	// The mention note and surface section are per-turn, so they are appended
 	// after the (stable) system prompt rather than composed into it.
 	system := BuildSystemPrompt(c.deps.Persona, composed.SystemPromptAddendum)
+	if !loaded {
+		system += "\n\n" + servicesUnavailableNote
+	}
 	if note := mentionNote(params.ProjectName, params.Mentions); note != "" {
 		system += "\n\n" + note
 	}
@@ -845,18 +848,20 @@ func (c *Conversation) meterSummary(ctx context.Context, params Params, used age
 
 // loadDocuments fetches the project's capability documents, degrading to none
 // (the built-in-only assistant) on any source failure rather than failing the
-// chat.
-func (c *Conversation) loadDocuments(ctx context.Context, params Params) []capability.CapabilityDocument {
+// chat. loaded is false when the source failed, so the turn can tell the
+// assistant its services didn't load; a project that simply has none is
+// loaded with no documents.
+func (c *Conversation) loadDocuments(ctx context.Context, params Params) (docs []capability.CapabilityDocument, loaded bool) {
 	if c.deps.Source == nil {
-		return nil
+		return nil, true
 	}
 	docs, err := c.deps.Source.Documents(ctx, params.ProjectName)
 	if err != nil {
 		c.logger.Warn("agent.documents.load_failed",
 			"projectName", params.ProjectName, "error", err.Error())
-		return nil
+		return nil, false
 	}
-	return docs
+	return docs, true
 }
 
 // Entitlements returns the provider services projectName is entitled to,
@@ -865,7 +870,7 @@ func (c *Conversation) loadDocuments(ctx context.Context, params Params) []capab
 // would not compose. It performs no MCP connect: a card claims entitlement,
 // not health.
 func (c *Conversation) Entitlements(ctx context.Context, projectName string) []capability.ServiceEntitlement {
-	docs := c.loadDocuments(ctx, Params{ProjectName: projectName})
+	docs, _ := c.loadDocuments(ctx, Params{ProjectName: projectName})
 	// This is the one path that reaches ScopeDocuments without going through
 	// Compose, so the scope options Compose would have built are rebuilt here.
 	// They must match: the card is precisely the surface that enumerates a
