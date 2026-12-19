@@ -7,7 +7,7 @@
 #
 # CAPTURE_FILE points at an in-container writable path (an emptyDir is mounted
 # there by the Deployment); GET /events reads it back for the P6 assertion.
-FROM node:26.15.1-slim@sha256:93330489917cc57bb5e8a42bed374e39b892d93bb7b8389b61e2a139f434016c
+FROM node:26.15.1-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
 WORKDIR /app
 COPY sink.mjs ./
 ENV SINK_HOST=0.0.0.0 \
