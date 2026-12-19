@@ -11,7 +11,7 @@
 # Build + load into kind (done by up.sh):
 #   docker build -t patch-e2e-backends:local -f e2e/gateway/streamco/Dockerfile e2e/streamco
 #   kind load docker-image patch-e2e-backends:local --name test-infra
-FROM node:26.15.1-slim@sha256:733cc443cf6497f7bbaa3e522c0367f36a806b53713eae68cbc28bfbc5e8849b
+FROM node:26.15.1-slim@sha256:93330489917cc57bb5e8a42bed374e39b892d93bb7b8389b61e2a139f434016c
 
 WORKDIR /app
 COPY . .
