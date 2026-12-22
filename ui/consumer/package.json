@@ -79,7 +79,7 @@
       "undici": "^7.30.5"
     },
     "monaco-editor": {
-      "dompurify": "^3.5.1"
+      "dompurify": "^3.5.2"
     }
   }
 }
