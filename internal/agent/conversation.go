@@ -248,6 +248,7 @@ type Deps struct {
 type Conversation struct {
 	deps   Deps
 	logger *slog.Logger
+	pauses compactionPauses
 }
 
 // New constructs a [Conversation].
@@ -626,9 +627,15 @@ func (c *Conversation) maybeCompact(ctx context.Context, params Params, window h
 	if history.EstimateTokens(turns) <= threshold {
 		return turns
 	}
+	if c.pauses.active(params) {
+		return turns
+	}
 	// Fail open: compactNow already logged and counted the failure, and
 	// returns turns unchanged, so the turn proceeds on plain Truncate.
-	compacted, _ := c.compactNow(ctx, params, window)
+	compacted, err := c.compactNow(ctx, params, window)
+	if err != nil && ctx.Err() == nil {
+		c.pauses.start(params)
+	}
 	return compacted
 }
 
