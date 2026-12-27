@@ -28,6 +28,10 @@ func noticePart(answer, notice string) *a2a.Part {
 func openFence(text string) string {
 	open := ""
 	for line := range strings.SplitSeq(text, "\n") {
+		indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+		if len(indent) >= 4 || strings.Contains(indent, "\t") {
+			continue
+		}
 		line = strings.TrimSpace(line)
 		if line == "" || (line[0] != '`' && line[0] != '~') {
 			continue

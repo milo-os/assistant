@@ -14,6 +14,10 @@ func TestNoticeTextClosesAnOpenCodeBlock(t *testing.T) {
 		"~~~\n```\ntext":                  "\n~~~\n\nnote",
 		"  ````md\n```\ntext\n```":        "\n````\n\nnote",
 		"``` inline ``` text":             "\n\nnote",
+		"Type this:\n\n    ```\n    text": "\n\nnote",
+		"Type this:\n\n\t```\n\ttext":     "\n\nnote",
+		"```md\n    ```\ntext":            "\n```\n\nnote",
+		"   ```\ntext":                    "\n```\n\nnote",
 	} {
 		if got := NoticeText(answer, "note"); got != want {
 			t.Errorf("NoticeText(%q) = %q, want %q", answer, got, want)
