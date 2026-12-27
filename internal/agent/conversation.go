@@ -505,6 +505,9 @@ func (c *Conversation) Run(ctx context.Context, params Params) *Stream {
 		MaxRetries:      c.deps.MaxRetries,
 		RetryBaseDelay:  c.deps.RetryBaseDelay,
 		RetryMaxDelay:   c.deps.RetryMaxDelay,
+		OnAttemptError: func(err error, retrying bool) {
+			c.logModelFailure(params, err, retrying)
+		},
 	})
 
 	return &Stream{
@@ -675,6 +678,7 @@ func (c *Conversation) compactNow(ctx context.Context, params Params, window his
 		attributionHeaders(c.deps.ModelMode, params.ProjectName, params.ContextID))
 	c.meterSummary(ctx, params, used)
 	if err != nil {
+		c.logModelFailure(params, err, false)
 		c.logger.Warn("agent.history.summarize_failed",
 			"projectName", params.ProjectName, "contextId", params.ContextID, "error", err.Error())
 		c.deps.Metrics.RecordCompaction("failed_open")
@@ -787,8 +791,9 @@ func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn,
 	defer func() { _ = stream.Close() }()
 
 	var (
-		text strings.Builder
-		used agentcore.Usage
+		text     strings.Builder
+		used     agentcore.Usage
+		finished bool
 	)
 	for {
 		part, err := stream.Recv()
@@ -803,7 +808,17 @@ func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn,
 			text.WriteString(part.Text)
 		case agentcore.StreamPartStepFinish:
 			used = used.Add(part.Usage)
+			finished = true
+		case agentcore.StreamPartError:
+			err := part.Err
+			if err == nil {
+				err = errors.New("model call failed")
+			}
+			return history.Turn{}, used, fmt.Errorf("agent: summarize: %w", err)
 		}
+	}
+	if !finished {
+		return history.Turn{}, used, errors.New("agent: summarize: the model stream ended early")
 	}
 
 	digest := strings.TrimSpace(text.String())

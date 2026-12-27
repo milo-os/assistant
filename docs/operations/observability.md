@@ -36,6 +36,31 @@ turn-start line was deliberately skipped: the completion line already
 carries duration, and doubling every turn's log volume for a marker with no
 extra information isn't worth it.
 
+### Rejected model calls
+
+`agent.model.call_failed` (warning) is logged once for each call the model
+provider rejects, including calls that are then retried and calls that
+summarize history. A call that gets no answer, such as a timeout or a dropped
+connection, does not log it.
+
+| Field | Value |
+|---|---|
+| `projectName`, `contextId`, `taskId` | The turn the call belongs to |
+| `provider` | The API spoken: `openai-compatible` (gateway mode) or `anthropic` |
+| `modelId` | The model asked for |
+| `status` | HTTP status. `200` means the rejection arrived inside the stream |
+| `requestId` | The provider's or gateway's request ID, to quote to their support. `other` when it is neither `req_` and letters or digits nor a UUID |
+| `errorType`, `errorCode`, `param` | The provider's values when they are documented ones, `other` when they are not, empty when absent |
+| `messageLength` | Length in bytes of the provider's message |
+| `class` | How the assistant classified it: `rate-limited`, `overloaded`, `transient`, `auth`, `invalid-request`, `context-length` or `upstream` |
+| `retrying` | `true` when the call is tried again |
+
+The provider's message is never logged, put on a span or shown in the chat,
+because it can repeat the prompt or a credential. To read it, look up
+`requestId` with the provider. The documented values are listed in
+`agentcore/provider_failure.go`. A new value logs as `other` until it is added
+there.
+
 ## Tracing
 
 OpenTelemetry, wired in `internal/tracing` (`tracing.Setup`, called from both
