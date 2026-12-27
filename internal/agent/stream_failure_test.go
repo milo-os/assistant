@@ -18,6 +18,8 @@ func TestFailureInsideTheStreamCountsAsAnError(t *testing.T) {
 		status  codes.Code
 	}{
 		"rejected":  {errors.New("the provider is overloaded"), "error", codes.Error},
+		"too long":  {agentcore.NewModelError(agentcore.ErrClassContextLength, 0, errors.New("too long")), "context-length", codes.Error},
+		"invalid":   {agentcore.NewModelError(agentcore.ErrClassInvalidRequest, 0, errors.New("invalid")), "error", codes.Error},
 		"no cause":  {nil, "error", codes.Error},
 		"timed out": {context.DeadlineExceeded, "error", codes.Error},
 		"stopped":   {context.Canceled, "success", codes.Unset},

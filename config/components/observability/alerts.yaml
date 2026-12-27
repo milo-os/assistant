@@ -122,10 +122,14 @@ spec:
       rules:
         - alert: AssistantModelCallErrorRateHigh
           expr: |
-            sum(rate(assistant_model_call_duration_seconds_count{outcome="error"}[5m]))
-            /
-            sum(rate(assistant_model_call_duration_seconds_count[5m]))
-            > 0.10
+            (
+              sum(rate(assistant_model_call_duration_seconds_count{outcome="error"}[5m]))
+              /
+              sum(rate(assistant_model_call_duration_seconds_count[5m]))
+              > 0.10
+            )
+            and
+            sum(increase(assistant_model_call_duration_seconds_count[5m])) >= 10
           for: 5m
           labels:
             severity: warning
@@ -137,14 +141,22 @@ spec:
               minutes, sustained for 5 minutes. Threshold: 10%. This is most
               often an upstream model-provider issue (rate limiting, outage,
               latency-induced timeouts) rather than a bug in this service —
-              check provider status before deep-diving locally.
+              check provider status before deep-diving locally. Each retry counts as
+              its own call. The rate includes requests the provider refused as
+              invalid and calls stopped by the turn deadline. It leaves out
+              conversations that were too long and replies people stopped.
+              Fewer than 10 calls in 5 minutes never fire this alert.
 
         - alert: AssistantModelCallErrorRateHigh
           expr: |
-            sum(rate(assistant_model_call_duration_seconds_count{outcome="error"}[5m]))
-            /
-            sum(rate(assistant_model_call_duration_seconds_count[5m]))
-            > 0.40
+            (
+              sum(rate(assistant_model_call_duration_seconds_count{outcome="error"}[5m]))
+              /
+              sum(rate(assistant_model_call_duration_seconds_count[5m]))
+              > 0.40
+            )
+            and
+            sum(increase(assistant_model_call_duration_seconds_count[5m])) >= 10
           for: 5m
           labels:
             severity: critical
@@ -153,6 +165,10 @@ spec:
             description: >-
               assistant_model_call_duration_seconds{outcome="error"} is
               {{ printf "%.2f" $value }} of all model calls over the last 5
-              minutes, sustained for 5 minutes. Threshold: 40%. Nearly every
-              conversation turn is now likely failing; page on-call and check
-              the model provider's status page first.
+              minutes, sustained for 5 minutes. Threshold: 40%. Many
+              conversation turns are likely failing; page on-call and check
+              the model provider's status page first. Each retry counts as
+              its own call. The rate includes requests the provider refused as
+              invalid and calls stopped by the turn deadline. It leaves out
+              conversations that were too long and replies people stopped.
+              Fewer than 10 calls in 5 minutes never fire this alert.

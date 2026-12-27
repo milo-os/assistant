@@ -65,7 +65,7 @@ func (m *tracingModel) Stream(ctx context.Context, req agentcore.Request) (agent
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		span.End()
-		m.metrics.RecordModelCall("error", time.Since(start))
+		m.metrics.RecordModelCall(failedOutcome(err), time.Since(start))
 		return nil, err
 	}
 	return &tracingStreamReader{inner: reader, span: span, metrics: m.metrics, start: start}, nil
@@ -110,6 +110,14 @@ func streamFailure(err error) error {
 	}
 }
 
+func failedOutcome(err error) string {
+	var me *agentcore.ModelError
+	if errors.As(err, &me) && me.Class == agentcore.ErrClassContextLength {
+		return string(agentcore.FinishContextLength)
+	}
+	return "error"
+}
+
 func (r *tracingStreamReader) Close() error {
 	err := r.inner.Close()
 	r.endSpan(nil)
@@ -128,7 +136,7 @@ func (r *tracingStreamReader) endSpan(err error) {
 	if err != nil && err != io.EOF {
 		r.span.RecordError(err)
 		r.span.SetStatus(codes.Error, err.Error())
-		outcome = "error"
+		outcome = failedOutcome(err)
 	}
 	r.span.End()
 	r.metrics.RecordModelCall(outcome, time.Since(r.start))
