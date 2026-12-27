@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -118,4 +119,63 @@ func modelFailures(logs string) []map[string]any {
 		}
 	}
 	return events
+}
+
+func TestFailedSummaryStreamKeepsTheWholeHistory(t *testing.T) {
+	rejection := agentcore.StreamPart{Kind: agentcore.StreamPartError, FinishReason: agentcore.FinishError,
+		Err: agentcore.NewProviderError(agentcore.ErrClassOverloaded, nil, "the provider is overloaded",
+			&agentcore.ProviderFailure{Provider: "anthropic", Status: 529, Type: "overloaded_error", MessageLength: 10})}
+	partial := agentcore.StreamPart{Kind: agentcore.StreamPartTextDelta, Text: "partial digest"}
+	params := Params{ProjectName: "demo-project", ContextID: "ctx-1"}
+
+	for name, c := range map[string]struct {
+		parts  []agentcore.StreamPart
+		reason string
+		events int
+	}{
+		"rejected":             {[]agentcore.StreamPart{rejection}, "the provider is overloaded", 1},
+		"rejected after text":  {[]agentcore.StreamPart{partial, rejection}, "the provider is overloaded", 1},
+		"cut off without word": {[]agentcore.StreamPart{partial}, "the model stream ended early", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := func(disabled bool) (*compactModel, *spyStore, *Conversation, *bytes.Buffer, Result) {
+				var logs bytes.Buffer
+				model, store := &compactModel{summarizeParts: c.parts}, newSpyStore()
+				conv := New(Deps{Model: model, ModelMode: "mock", Emitter: noopEmitter(), History: store,
+					HistoryTokenBudget: 200, SummarizationDisabled: disabled, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+				return model, store, conv, &logs, fillTurns(t, conv, params, 7)
+			}
+			model, store, conv, logs, res := run(false)
+			plain, _, _, _, _ := run(true)
+
+			if res.State != StateCompleted {
+				t.Fatalf("turn state = %s, want completed", res.State)
+			}
+			if len(model.summarizeCalls()) != 1 {
+				t.Fatalf("got %d summary calls, want 1", len(model.summarizeCalls()))
+			}
+			got, want := model.requests[len(model.requests)-1], plain.requests[len(plain.requests)-1]
+			if len(got.Messages) != len(want.Messages) {
+				t.Fatalf("the chat sent %d messages, want the %d it sends without summaries", len(got.Messages), len(want.Messages))
+			}
+			if n := len(modelFailures(logs.String())); n != c.events {
+				t.Fatalf("got %d events, want %d: %s", n, c.events, logs.String())
+			}
+
+			before, err := store.Turns(context.Background(), params.ProjectName, params.ContextID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := conv.Compact(context.Background(), params); err == nil || !strings.Contains(err.Error(), c.reason) {
+				t.Fatalf("Compact error = %v, want %q", err, c.reason)
+			}
+			after, err := store.Turns(context.Background(), params.ProjectName, params.ContextID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if store.compactCalls != 0 || len(before) == 0 || !reflect.DeepEqual(before, after) {
+				t.Fatalf("history changed: %d writes, %d turns before, %d after", store.compactCalls, len(before), len(after))
+			}
+		})
+	}
 }

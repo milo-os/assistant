@@ -791,8 +791,9 @@ func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn,
 	defer func() { _ = stream.Close() }()
 
 	var (
-		text strings.Builder
-		used agentcore.Usage
+		text     strings.Builder
+		used     agentcore.Usage
+		finished bool
 	)
 	for {
 		part, err := stream.Recv()
@@ -807,7 +808,17 @@ func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn,
 			text.WriteString(part.Text)
 		case agentcore.StreamPartStepFinish:
 			used = used.Add(part.Usage)
+			finished = true
+		case agentcore.StreamPartError:
+			err := part.Err
+			if err == nil {
+				err = errors.New("model call failed")
+			}
+			return history.Turn{}, used, fmt.Errorf("agent: summarize: %w", err)
 		}
+	}
+	if !finished {
+		return history.Turn{}, used, errors.New("agent: summarize: the model stream ended early")
 	}
 
 	digest := strings.TrimSpace(text.String())

@@ -18,7 +18,9 @@ import (
 type compactModel struct {
 	requests      []agentcore.Request
 	failSummarize bool
-	summaryText   string // defaults to "digest" when empty
+	// summarizeParts, when set, is the whole stream of each summarize call.
+	summarizeParts []agentcore.StreamPart
+	summaryText    string // defaults to "digest" when empty
 	// duringSummarize, when set, runs inside each summarize call, before the
 	// digest is returned — a stand-in for work that lands while it is in flight.
 	duringSummarize func()
@@ -44,6 +46,9 @@ func (m *compactModel) Stream(ctx context.Context, req agentcore.Request) (agent
 		}
 		if m.failSummarize {
 			return nil, errors.New("summarize exploded")
+		}
+		if m.summarizeParts != nil {
+			return &partReader{parts: m.summarizeParts}, nil
 		}
 		if m.duringSummarize != nil {
 			m.duringSummarize()
