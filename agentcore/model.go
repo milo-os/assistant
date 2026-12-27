@@ -153,6 +153,14 @@ const (
 	// were also pending they may be truncated, so the loop finishes
 	// explicitly rather than executing them (loop rule 1).
 	FinishLength FinishReason = "length"
+	// FinishContextLength means the step filled the model's context window
+	// before the reply was done. Pending tool calls are treated as they are
+	// for [FinishLength].
+	FinishContextLength FinishReason = "context-length"
+	// FinishUnknown means the provider gave no stop reason, or one that is
+	// not a normal end of turn, such as a refusal. The run still ends as it
+	// does for [FinishStop].
+	FinishUnknown FinishReason = "unknown"
 	// FinishStepLimit means the loop reached its configured step limit and
 	// stopped gracefully (loop rule 3).
 	FinishStepLimit FinishReason = "step-limit"

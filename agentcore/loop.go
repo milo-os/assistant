@@ -162,10 +162,10 @@ func (r *run) drive() {
 			return
 		}
 		// Rule 1 (explicit truncation case): tool calls are pending but the
-		// step ran out of output budget, so they may be incomplete. Finish
-		// rather than execute them.
-		if reason == FinishLength {
-			r.emit(StreamPart{Kind: StreamPartFinish, FinishReason: FinishLength, TotalUsage: r.total})
+		// step ran out of output budget or context window, so they may be
+		// incomplete. Finish rather than execute them.
+		if reason == FinishLength || reason == FinishContextLength {
+			r.emit(StreamPart{Kind: StreamPartFinish, FinishReason: reason, TotalUsage: r.total})
 			return
 		}
 

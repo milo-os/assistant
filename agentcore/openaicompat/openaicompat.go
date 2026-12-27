@@ -206,7 +206,7 @@ func (m *Model) Stream(ctx context.Context, req agentcore.Request) (agentcore.St
 			return
 		}
 
-		reason := agentcore.FinishStop
+		reason := agentcore.FinishUnknown
 		if len(acc.Choices) > 0 {
 			for _, tc := range acc.Choices[0].Message.ToolCalls {
 				// The accumulator fills the union's fields directly (no raw
@@ -331,8 +331,10 @@ func mapFinishReason(reason string) agentcore.FinishReason {
 		return agentcore.FinishToolCalls
 	case "length":
 		return agentcore.FinishLength
-	default:
+	case "stop":
 		return agentcore.FinishStop
+	default:
+		return agentcore.FinishUnknown
 	}
 }
 

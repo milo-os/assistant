@@ -542,6 +542,13 @@ const (
 // went wrong.
 const errEmptyAnswer = "the assistant finished without an answer"
 
+// errContextFull and errOutputLimit are the messages a turn ends with when
+// the model ran out of room before the reply was done.
+const (
+	errContextFull = "the reply was cut off because the conversation is too long for the model; start a new chat, or ask for less at once"
+	errOutputLimit = "the reply was cut off because it reached the length limit; ask again for a shorter answer, or for one part at a time"
+)
+
 // failedStream returns a Stream that yields no events and finalizes as
 // [StateFailed] with msg, for a turn that cannot start at all. It still
 // records the turn metric and meters nothing, like any other failed turn.
@@ -794,6 +801,7 @@ func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn,
 		text     strings.Builder
 		used     agentcore.Usage
 		finished bool
+		reason   agentcore.FinishReason
 	)
 	for {
 		part, err := stream.Recv()
@@ -809,6 +817,7 @@ func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn,
 		case agentcore.StreamPartStepFinish:
 			used = used.Add(part.Usage)
 			finished = true
+			reason = part.FinishReason
 		case agentcore.StreamPartError:
 			err := part.Err
 			if err == nil {
@@ -819,6 +828,9 @@ func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn,
 	}
 	if !finished {
 		return history.Turn{}, used, errors.New("agent: summarize: the model stream ended early")
+	}
+	if reason != agentcore.FinishStop {
+		return history.Turn{}, used, fmt.Errorf("agent: summarize: the model stopped before the digest was done (%s)", reason)
 	}
 
 	digest := strings.TrimSpace(text.String())
@@ -1017,7 +1029,7 @@ func (s *Stream) Recv() (Event, error) {
 			}
 		case agentcore.StreamPartFinish:
 			s.total = part.TotalUsage
-			s.state = stateFromReason(part.FinishReason)
+			s.state, s.errMsg = outcomeOf(part.FinishReason)
 		case agentcore.StreamPartError:
 			// A failed or canceled run still carries the usage of the steps
 			// that completed before it broke, so those inferences are metered
@@ -1211,9 +1223,15 @@ func countTokenEvents(events []usage.Event) int {
 	return n
 }
 
-func stateFromReason(reason agentcore.FinishReason) State {
-	if reason == agentcore.FinishCanceled {
-		return StateCanceled
+func outcomeOf(reason agentcore.FinishReason) (State, string) {
+	switch reason {
+	case agentcore.FinishCanceled:
+		return StateCanceled, ""
+	case agentcore.FinishContextLength:
+		return StateFailed, errContextFull
+	case agentcore.FinishLength:
+		return StateFailed, errOutputLimit
+	default:
+		return StateCompleted, ""
 	}
-	return StateCompleted
 }
