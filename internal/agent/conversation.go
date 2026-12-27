@@ -351,9 +351,13 @@ type UsageSummary struct {
 // Result is the terminal outcome of a run, available from [Stream.Result]
 // after the stream reaches io.EOF.
 type Result struct {
-	State       State
-	Text        string
-	Error       string
+	State State
+	Text  string
+	Error string
+	// Notice is a note for the person about a completed turn whose reply was
+	// cut off. It is not part of Text and is never stored, so the model does
+	// not read it back as its own words.
+	Notice      string
 	Usage       UsageSummary
 	UsageEvents []usage.Event
 }
@@ -543,11 +547,15 @@ const (
 // went wrong.
 const errEmptyAnswer = "the assistant finished without an answer"
 
-// errContextFull and errOutputLimit are the messages a turn ends with when
-// the model ran out of room before the reply was done.
+// noticeContextFull and noticeOutputLimit are the notes a completed turn
+// carries when the model ran out of room after part of a reply (see
+// [Result.Notice]). errContextFull and errOutputLimit are the messages a turn
+// ends with when there was no reply at all.
 const (
-	errContextFull = "the reply was cut off because the conversation is too long for the model; start a new chat, or ask for less at once"
-	errOutputLimit = "the reply was cut off because it reached the length limit; ask again for a shorter answer, or for one part at a time"
+	noticeContextFull = "This reply was cut off because the conversation is too long for the model. Start a new chat to go on."
+	noticeOutputLimit = "This reply was cut off because it reached the length limit. Send \"continue\" to get the rest."
+	errContextFull    = "the conversation is too long for the model, so there was no room for an answer; start a new chat"
+	errOutputLimit    = "the length limit was reached before there was an answer; ask for a shorter answer, or for one part at a time"
 )
 
 // failedStream returns a Stream that yields no events and finalizes as
@@ -957,6 +965,7 @@ type Stream struct {
 	total     agentcore.Usage
 	state     State
 	errMsg    string
+	finish    agentcore.FinishReason
 	result    *Result
 	finalized bool
 }
@@ -1036,7 +1045,8 @@ func (s *Stream) Recv() (Event, error) {
 			}
 		case agentcore.StreamPartFinish:
 			s.total = part.TotalUsage
-			s.state, s.errMsg = outcomeOf(part.FinishReason)
+			s.state = stateFromReason(part.FinishReason)
+			s.finish = part.FinishReason
 		case agentcore.StreamPartError:
 			// A failed or canceled run still carries the usage of the steps
 			// that completed before it broke, so those inferences are metered
@@ -1095,9 +1105,18 @@ func (s *Stream) finalize() {
 	// Settle that before anything reports the state, so the metric, the span,
 	// the stored turn and the result all say failed. Only the classification
 	// trims: the stored answer keeps the text as streamed.
+	notice, empty := cutOffMessages(s.finish)
 	if s.state == StateCompleted && strings.TrimSpace(s.answer()) == "" {
 		s.state = StateFailed
-		s.errMsg = errEmptyAnswer
+		s.errMsg = empty
+	}
+	if notice != "" {
+		s.conv.logger.Info("agent.turn.cut_off",
+			"reason", string(s.finish), "outcome", string(s.state), "taskId", s.params.TaskID,
+			"projectName", s.params.ProjectName, "contextId", s.params.ContextID)
+	}
+	if s.state != StateCompleted {
+		notice = ""
 	}
 
 	// Release the per-turn deadline timer now that the run is done. Metering
@@ -1128,6 +1147,7 @@ func (s *Stream) finalize() {
 		State:       s.state,
 		Text:        s.text.String(),
 		Error:       s.errMsg,
+		Notice:      notice,
 		UsageEvents: events,
 		Usage: UsageSummary{
 			InputTokens:              s.total.Input,
@@ -1230,15 +1250,20 @@ func countTokenEvents(events []usage.Event) int {
 	return n
 }
 
-func outcomeOf(reason agentcore.FinishReason) (State, string) {
+func stateFromReason(reason agentcore.FinishReason) State {
+	if reason == agentcore.FinishCanceled {
+		return StateCanceled
+	}
+	return StateCompleted
+}
+
+func cutOffMessages(reason agentcore.FinishReason) (notice, empty string) {
 	switch reason {
-	case agentcore.FinishCanceled:
-		return StateCanceled, ""
 	case agentcore.FinishContextLength:
-		return StateFailed, errContextFull
+		return noticeContextFull, errContextFull
 	case agentcore.FinishLength:
-		return StateFailed, errOutputLimit
+		return noticeOutputLimit, errOutputLimit
 	default:
-		return StateCompleted, ""
+		return "", errEmptyAnswer
 	}
 }

@@ -125,6 +125,21 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 			if result.Text != "" {
 				finalMsg = agentMessage(ec, result.Text)
 			}
+			if result.Notice != "" {
+				part := noticePart(result.Text, result.Notice)
+				ev := responseArtifactEvent(ec, "")
+				if sink.emitted || result.Text != "" {
+					ev = a2a.NewArtifactUpdateEvent(ec, responseArtifactID)
+				}
+				ev.Artifact.Parts = a2a.ContentParts{part}
+				if !yield(ev, nil) {
+					return
+				}
+				if finalMsg == nil {
+					finalMsg = a2a.NewMessageForTask(a2a.MessageRoleAgent, ec)
+				}
+				finalMsg.Parts = append(finalMsg.Parts, part)
+			}
 			e.logger.Info("a2a.task.finalized", "taskId", string(ec.TaskID), "project", projectName, "state", "completed")
 			yield(a2a.NewStatusUpdateEvent(ec, a2a.TaskStateCompleted, finalMsg), nil)
 		}

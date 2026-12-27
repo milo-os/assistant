@@ -203,7 +203,8 @@ func (m *Metrics) RecordToolCall(tool, outcome string) {
 }
 
 // RecordModelCall observes one model inference call's duration under outcome
-// ("success"/"error").
+// ("success"/"error", or "length"/"context-length" when the reply was cut off
+// at the output limit or the context window).
 func (m *Metrics) RecordModelCall(outcome string, d time.Duration) {
 	if m == nil {
 		return

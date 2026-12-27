@@ -192,10 +192,16 @@ func (r *SendMessageREST) Connect(ctx context.Context, id string, _ runtime.Obje
 		}, sink)
 		stopKeepAlive()
 
+		text := result.Text
+		if result.Notice != "" {
+			note := a2a.NoticeText(result.Text, result.Notice)
+			sink.OnTextDelta(note)
+			text += note
+		}
 		sink.writeEvent(doneEvent{
 			Type:  "done",
 			State: string(result.State),
-			Text:  result.Text,
+			Text:  text,
 			Error: result.Error,
 		})
 	}), nil

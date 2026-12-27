@@ -82,6 +82,7 @@ type tracingStreamReader struct {
 	span    trace.Span
 	metrics *appmetrics.Metrics
 	start   time.Time
+	finish  agentcore.FinishReason
 	ended   bool
 }
 
@@ -90,6 +91,8 @@ func (r *tracingStreamReader) Recv() (agentcore.StreamPart, error) {
 	switch {
 	case err != nil:
 		r.endSpan(err)
+	case part.Kind == agentcore.StreamPartStepFinish:
+		r.finish = part.FinishReason
 	case part.Kind == agentcore.StreamPartError:
 		r.endSpan(streamFailure(part.Err))
 	}
@@ -119,6 +122,9 @@ func (r *tracingStreamReader) endSpan(err error) {
 	}
 	r.ended = true
 	outcome := "success"
+	if r.finish == agentcore.FinishLength || r.finish == agentcore.FinishContextLength {
+		outcome = string(r.finish)
+	}
 	if err != nil && err != io.EOF {
 		r.span.RecordError(err)
 		r.span.SetStatus(codes.Error, err.Error())

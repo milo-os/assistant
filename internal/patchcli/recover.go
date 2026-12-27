@@ -78,13 +78,32 @@ func answerFromTask(task *a2a.Task) string {
 		if art == nil || art.ID != responseArtifactID {
 			continue
 		}
-		b.WriteString(textOf(art.Parts))
+		text, _ := splitNotice(art.Parts)
+		b.WriteString(text)
 	}
 	if b.Len() > 0 {
 		return b.String()
 	}
 	if task.Status.Message != nil {
-		return textOf(task.Status.Message.Parts)
+		text, _ := splitNotice(task.Status.Message.Parts)
+		return text
+	}
+	return ""
+}
+
+// noteFromTask is the note to show under a recovered answer: why the task
+// failed, or that its reply was cut off.
+func noteFromTask(task *a2a.Task) string {
+	if task == nil || task.Status.State != a2a.TaskStateCompleted {
+		return failureFromTask(task)
+	}
+	for _, art := range task.Artifacts {
+		if art == nil {
+			continue
+		}
+		if _, notice := splitNotice(art.Parts); notice != "" {
+			return notice
+		}
 	}
 	return ""
 }

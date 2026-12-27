@@ -120,7 +120,7 @@ The six metrics, what records them, and where:
 |---|---|---|---|
 | `assistant_conversation_turn_duration_seconds` | histogram | `state` (completed/failed/canceled) | `Stream.finalize`, next to `endTurnSpan` |
 | `assistant_tool_call_total` | counter | `tool`, `outcome` (success/error) | `tracedTools`' `tracingTool.Execute`, next to the `tool.execute` span |
-| `assistant_model_call_duration_seconds` | histogram | `outcome` (success/error) | `tracedModel`'s stream-reader `endSpan`, next to the `model.stream` span. A call that fails inside the stream is an `error`, a call the person stopped is not, and each retry counts as its own call |
+| `assistant_model_call_duration_seconds` | histogram | `outcome` (success/error/length/context-length) | `tracedModel`'s stream-reader `endSpan`, next to the `model.stream` span. A call that fails inside the stream is an `error`, a call the person stopped is not, and each retry counts as its own call. `length` and `context-length` are replies cut off at the output limit and the context window; `agent.turn.cut_off` logs the turn |
 | `assistant_history_compaction_total` | counter | `outcome` (success/failed_open) | `Conversation.maybeCompact`, at the same summarize/`Compact` fail-open branches described in `docs/conversation-summarization-design.md` |
 | `assistant_gap_report_total` | counter | `outcome` (success/error) | `reportCapabilityGapTool.Execute` in `internal/capability/gapreport.go` |
 | `assistant_chat_rate_limited_total` | counter | `route` (chat/a2a) | `ratelimit.Limiter.Allow` in `internal/ratelimit`, when a caller is over `CHAT_RATE_LIMIT` |

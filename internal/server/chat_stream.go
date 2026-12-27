@@ -165,7 +165,13 @@ func chatStreamHandler(runner assistanta2a.AgentRunner, limiter *ratelimit.Limit
 			logger.Error("http.chatstream.failed", "contextId", contextID, "projectName", projectName, "error", msg)
 			sink.writeDone("failed", "", msg)
 		default: // RunCompleted
-			sink.writeDone("completed", result.Text, "")
+			text := result.Text
+			if result.Notice != "" {
+				note := assistanta2a.NoticeText(result.Text, result.Notice)
+				sink.OnTextDelta(note)
+				text += note
+			}
+			sink.writeDone("completed", text, "")
 		}
 	}
 }

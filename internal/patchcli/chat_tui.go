@@ -88,6 +88,7 @@ type (
 		contextID string
 		failed    bool
 		failMsg   string
+		notice    string
 	}
 	// streamErrMsg is a transport/stream error surfaced by the a2a client.
 	streamErrMsg struct {
@@ -552,7 +553,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.contextID != "" {
 			m.contextID = msg.contextID
 		}
-		note := ""
+		note := msg.notice
 		if msg.failed {
 			note = msg.failMsg
 			if note == "" {
@@ -1808,6 +1809,7 @@ func consumeStream(ctx context.Context, events iter.Seq2[a2a.Event, error], gen 
 	// there is no way to tell a finished stream from a dropped one: a graceful
 	// close ends the iterator with no error at all.
 	finished := false
+	notice := ""
 	for ev, err := range events {
 		if err != nil {
 			// A break with a task id behind it is recoverable — the turn is
@@ -1832,7 +1834,11 @@ func consumeStream(ctx context.Context, events iter.Seq2[a2a.Event, error], gen 
 		}
 		switch e := ev.(type) {
 		case *a2a.TaskArtifactUpdateEvent:
-			if t := textOf(e.Artifact.Parts); t != "" {
+			t, note := splitNotice(e.Artifact.Parts)
+			if note != "" {
+				notice = note
+			}
+			if t != "" {
 				send(streamChunkMsg{gen: gen, text: t})
 			}
 		case *a2a.Message:
@@ -1866,7 +1872,7 @@ func consumeStream(ctx context.Context, events iter.Seq2[a2a.Event, error], gen 
 		send(streamBrokeMsg{gen: gen, taskID: task})
 		return
 	}
-	send(streamDoneMsg{gen: gen, contextID: seen})
+	send(streamDoneMsg{gen: gen, contextID: seen, notice: notice})
 }
 
 // recoverCmd polls the durable task store for a turn whose stream broke. It is
@@ -1973,7 +1979,7 @@ func (m *chatModel) finishRecovered(msg recoverDoneMsg) tea.Cmd {
 		}
 	}
 	if msg.err == nil {
-		return m.commitAnswer(failureFromTask(msg.task))
+		return m.commitAnswer(noteFromTask(msg.task))
 	}
 	note := "the connection dropped and the answer could not be recovered: " + msg.err.Error()
 	if m.taskID != "" {
