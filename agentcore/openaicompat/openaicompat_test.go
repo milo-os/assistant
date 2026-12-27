@@ -368,6 +368,35 @@ func TestClassifiesContextLength(t *testing.T) {
 	}
 }
 
+func TestClassifiesContextLengthFromAnyErrorField(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want agentcore.ErrorClass
+	}{
+		{"code only", `{"error":{"message":"Bad request","type":"invalid_request_error","code":"context_length_exceeded"}}`, agentcore.ErrClassContextLength},
+		{"message only", `{"error":{"message":"This model's maximum context length is 128000 tokens","type":"invalid_request_error"}}`, agentcore.ErrClassContextLength},
+		{"type only", `{"error":{"message":"Bad request","type":"context_length_exceeded"}}`, agentcore.ErrClassContextLength},
+		{"unrelated", `{"error":{"message":"Unknown parameter","type":"invalid_request_error","code":"unknown_parameter"}}`, agentcore.ErrClassInvalidRequest},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var hits int
+			srv := errorServer(t, 400, c.body, nil, &hits)
+			defer srv.Close()
+
+			err := streamErr(t, New(Options{ModelID: "patch-stub-v1", BaseURL: srv.URL}))
+			var me *agentcore.ModelError
+			if !errors.As(err, &me) {
+				t.Fatalf("not a ModelError: %v", err)
+			}
+			if me.Class != c.want {
+				t.Fatalf("class = %v, want %v", me.Class, c.want)
+			}
+		})
+	}
+}
+
 // TestClassifyHonorsRetryAfterHeader pins that a Retry-After on a 429 lands on
 // the classified error for the loop to honor.
 func TestClassifyHonorsRetryAfterHeader(t *testing.T) {
