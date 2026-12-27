@@ -133,12 +133,61 @@ func TestCutOffSummaryIsNotStored(t *testing.T) {
 			conv := New(Deps{Model: model, ModelMode: "mock", Emitter: noopEmitter(), History: store, HistoryTokenBudget: 200})
 			params := Params{ProjectName: "demo-project", ContextID: "ctx-1"}
 			fillTurns(t, conv, params, 7)
-			if len(model.summarizeCalls()) != 1 || store.compactCalls != 0 {
-				t.Fatalf("got %d summary calls and %d writes, want 1 and 0", len(model.summarizeCalls()), store.compactCalls)
+			want := 1
+			if reason == agentcore.FinishLength {
+				want = 2
+			}
+			if len(model.summarizeCalls()) != want || store.compactCalls != 0 {
+				t.Fatalf("got %d summary calls and %d writes, want %d and 0", len(model.summarizeCalls()), store.compactCalls, want)
 			}
 			if err := conv.Compact(context.Background(), params); err == nil {
 				t.Fatal("Compact reported success for a partial digest")
 			}
 		})
+	}
+}
+
+func TestLongSummaryIsAskedForOnceMore(t *testing.T) {
+	params := Params{ProjectName: "demo-project", ContextID: "ctx-1"}
+	for name, c := range map[string]struct {
+		longDigests, writes int
+		logged              bool
+	}{
+		"shorter one fits":        {1, 1, false},
+		"shorter one is too long": {2, 0, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			model, store := &compactModel{longDigests: c.longDigests}, newSpyStore()
+			conv := New(Deps{Model: model, ModelMode: "mock", Emitter: noopEmitter(), History: store, HistoryTokenBudget: 200,
+				Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+			fillTurns(t, conv, params, 9)
+
+			calls := model.summarizeCalls()
+			if len(calls) != 2 || store.compactCalls != c.writes {
+				t.Fatalf("got %d summary calls and %d writes, want 2 and %d", len(calls), store.compactCalls, c.writes)
+			}
+			prompt := func(r agentcore.Request) string { return r.Messages[len(r.Messages)-1].Content[0].Text }
+			if prompt(calls[0]) != summarizeUserPrompt || prompt(calls[1]) != summarizeShorterPrompt {
+				t.Fatalf("asked %q, then %q", prompt(calls[0]), prompt(calls[1]))
+			}
+			if got := strings.Contains(logs.String(), "agent.history.summary_too_long"); got != c.logged {
+				t.Fatalf("logged = %v, want %v: %s", got, c.logged, logs.String())
+			}
+			if strings.Contains(logs.String(), "agent.history.summarize_failed") {
+				t.Fatalf("logged as another failure: %s", logs.String())
+			}
+			if c.writes == 1 && store.lastSummary.AssistantText != "digest" {
+				t.Fatalf("stored %q", store.lastSummary.AssistantText)
+			}
+		})
+	}
+}
+
+func TestBothSummaryCallsAreCounted(t *testing.T) {
+	model := &compactModel{longDigests: 1, summaryUsage: agentcore.Usage{Input: 100, Output: 40}}
+	_, used, err := summarize(context.Background(), model, []history.Turn{{UserText: "q", AssistantText: "a"}}, nil)
+	if err != nil || used.Input != 200 || used.Output != 80 {
+		t.Fatalf("used = %+v, err = %v", used, err)
 	}
 }

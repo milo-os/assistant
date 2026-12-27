@@ -87,6 +87,13 @@ const summarizeSystemPrompt = "You compact conversation history for an AI assist
 // after the turns being compacted (rendered via history.Messages).
 const summarizeUserPrompt = "Summarize the conversation above into a compact digest."
 
+// summarizeShorterPrompt replaces summarizeUserPrompt after a digest that
+// reached the output limit.
+const summarizeShorterPrompt = "Summarize the conversation above into a digest of at most 150 words. " +
+	"Keep only decisions, open threads and the names a later turn needs."
+
+var errSummaryTooLong = errors.New("the digest reached the output limit")
+
 // summarizeMaxOutputTokens bounds the summarize model call's output. It is
 // sized comfortably above history.MaxSummaryTurnLen (in tokens, roughly
 // MaxSummaryTurnLen/4) so the model is never cut off before the digest is
@@ -705,7 +712,11 @@ func (c *Conversation) compactNow(ctx context.Context, params Params, window his
 	c.meterSummary(ctx, params, used)
 	if err != nil {
 		c.logModelFailure(params, err, false)
-		c.logger.Warn("agent.history.summarize_failed",
+		event := "agent.history.summarize_failed"
+		if errors.Is(err, errSummaryTooLong) {
+			event = "agent.history.summary_too_long"
+		}
+		c.logger.Warn(event,
 			"projectName", params.ProjectName, "contextId", params.ContextID, "error", err.Error())
 		c.deps.Metrics.RecordCompaction("failed_open")
 		return turns, fmt.Errorf("agent: compact: summarize: %w", err)
@@ -803,8 +814,20 @@ func (c *Conversation) Compact(ctx context.Context, params Params) error {
 // headers are the gateway attribution headers the turn's own model calls
 // carry. It also returns the tokens the call used, including when it fails
 // after the model has already done (and billed) the work.
+//
+// A digest that reaches the output limit is asked for once more, shorter.
+// When that one is cut off too, the error is [errSummaryTooLong].
 func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn, headers map[string]string) (history.Turn, agentcore.Usage, error) {
-	messages := append(history.Messages(turns), agentcore.UserMessage(summarizeUserPrompt))
+	summary, used, err := summarizeOnce(ctx, model, turns, headers, summarizeUserPrompt)
+	if !errors.Is(err, errSummaryTooLong) {
+		return summary, used, err
+	}
+	summary, again, err := summarizeOnce(ctx, model, turns, headers, summarizeShorterPrompt)
+	return summary, used.Add(again), err
+}
+
+func summarizeOnce(ctx context.Context, model agentcore.Model, turns []history.Turn, headers map[string]string, prompt string) (history.Turn, agentcore.Usage, error) {
+	messages := append(history.Messages(turns), agentcore.UserMessage(prompt))
 	stream, err := model.Stream(ctx, agentcore.Request{
 		System:          summarizeSystemPrompt,
 		Messages:        messages,
@@ -847,6 +870,9 @@ func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn,
 	}
 	if !finished {
 		return history.Turn{}, used, errors.New("agent: summarize: the model stream ended early")
+	}
+	if reason == agentcore.FinishLength {
+		return history.Turn{}, used, fmt.Errorf("agent: summarize: %w", errSummaryTooLong)
 	}
 	if reason != agentcore.FinishStop {
 		return history.Turn{}, used, fmt.Errorf("agent: summarize: the model stopped before the digest was done (%s)", reason)
