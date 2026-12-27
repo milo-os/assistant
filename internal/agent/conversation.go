@@ -356,7 +356,8 @@ type Result struct {
 	Error string
 	// Notice is a note for the person about a completed turn whose reply was
 	// cut off. It is not part of Text and is never stored, so the model does
-	// not read it back as its own words.
+	// not read it back as its own words. What is stored, when a tool call was
+	// dropped, is a record that it did not run (see [Stream.answer]).
 	Notice      string
 	Usage       UsageSummary
 	UsageEvents []usage.Event
@@ -550,12 +551,15 @@ const errEmptyAnswer = "the assistant finished without an answer"
 // noticeContextFull and noticeOutputLimit are the notes a completed turn
 // carries when the model ran out of room after part of a reply (see
 // [Result.Notice]). errContextFull and errOutputLimit are the messages a turn
-// ends with when there was no reply at all.
+// ends with when there was no reply at all. A provider can report a full
+// context window as its output limit, so the output limit messages fit both.
+// noticeNotRun replaces either note when a tool call was dropped.
 const (
 	noticeContextFull = "This reply was cut off because the conversation is too long for the model. Start a new chat to go on."
-	noticeOutputLimit = "This reply was cut off because it reached the length limit. Send \"continue\" to get the rest."
+	noticeOutputLimit = "This reply was cut off because it reached a length limit. Send \"continue\" to get the rest. If that does not help, start a new chat."
+	noticeNotRun      = "This reply was cut off before an action was complete, so that action did not run. Ask for it in smaller parts. If that does not help, start a new chat."
 	errContextFull    = "the conversation is too long for the model, so there was no room for an answer; start a new chat"
-	errOutputLimit    = "the length limit was reached before there was an answer; ask for a shorter answer, or for one part at a time"
+	errOutputLimit    = "a length limit was reached before there was an answer; ask for a shorter answer, or for one part at a time, and if that does not help, start a new chat"
 )
 
 // failedStream returns a Stream that yields no events and finalizes as
@@ -966,6 +970,7 @@ type Stream struct {
 	state     State
 	errMsg    string
 	finish    agentcore.FinishReason
+	notRun    []string
 	result    *Result
 	finalized bool
 }
@@ -1035,6 +1040,9 @@ func (s *Stream) Recv() (Event, error) {
 			// the matching tool call; the content itself stays internal.
 			// ask_choice showed no activity, so there is nothing to close.
 			if part.ToolResult != nil && part.ToolResult.Name != AskChoiceToolName {
+				if part.ToolResult.NotRun {
+					s.notRun = append(s.notRun, part.ToolResult.Name)
+				}
 				s.queuePlanEvents(*part.ToolResult)
 				return Event{
 					Kind:       EventToolResult,
@@ -1106,13 +1114,16 @@ func (s *Stream) finalize() {
 	// the stored turn and the result all say failed. Only the classification
 	// trims: the stored answer keeps the text as streamed.
 	notice, empty := cutOffMessages(s.finish)
+	if len(s.notRun) > 0 {
+		notice = noticeNotRun
+	}
 	if s.state == StateCompleted && strings.TrimSpace(s.answer()) == "" {
 		s.state = StateFailed
 		s.errMsg = empty
 	}
 	if notice != "" {
 		s.conv.logger.Info("agent.turn.cut_off",
-			"reason", string(s.finish), "outcome", string(s.state), "taskId", s.params.TaskID,
+			"reason", string(s.finish), "outcome", string(s.state), "toolCallsNotRun", len(s.notRun), "taskId", s.params.TaskID,
 			"projectName", s.params.ProjectName, "contextId", s.params.ContextID)
 	}
 	if s.state != StateCompleted {
@@ -1162,7 +1173,8 @@ func (s *Stream) finalize() {
 }
 
 // answer is what the turn showed the user as its reply: the streamed text,
-// then any plans and the question it ended on, in the form they are stored.
+// then any plans, the question it ended on, and a record of the tool calls
+// that were cut off, in the form they are stored.
 func (s *Stream) answer() string {
 	answer := s.text.String()
 	for _, p := range s.plans {
@@ -1171,7 +1183,14 @@ func (s *Stream) answer() string {
 	if s.choices != nil {
 		answer = strings.TrimSpace(answer + "\n\n" + choicesText(*s.choices))
 	}
+	if len(s.notRun) > 0 {
+		answer = strings.TrimSpace(answer + "\n\n" + notRunText(s.notRun))
+	}
 	return answer
+}
+
+func notRunText(tools []string) string {
+	return "[Record of this turn: the reply was cut off here, and these tool calls did not run: " + strings.Join(tools, ", ") + ".]"
 }
 
 // turnStatus maps a settled turn state to the status it is stored with. A

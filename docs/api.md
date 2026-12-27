@@ -115,7 +115,9 @@ Deviations (intentional, documented):
   own, so a client can show it apart from the answer. `patch chat` prints it to
   stderr. The chat endpoint and `sendmessage` stream it as the last
   `text_delta`. The note is not stored with the conversation, so it is gone
-  after a reload and the model never sees it.
+  after a reload and the model never sees it. When the cut dropped a tool call,
+  a one-line record that the call did not run is stored with the reply instead,
+  so the next turn knows.
 - The agent card is **unsigned** (no `signatures`). See Follow-ups.
 - Push notifications and `SubscribeToTask` (resubscribe) are unimplemented
   and rejected cleanly.

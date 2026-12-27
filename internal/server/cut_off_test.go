@@ -19,7 +19,7 @@ func TestContinueAfterACutOffReply(t *testing.T) {
 		Role    string `json:"role"`
 		Content any    `json:"content"`
 	}
-	const cutOff = "This reply was cut off because it reached the length limit"
+	const cutOff = "This reply was cut off because it reached a length limit"
 
 	var requests [][]message
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

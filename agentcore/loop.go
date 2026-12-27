@@ -13,10 +13,6 @@ import (
 // the caller and never triggers a retry — the run simply unwinds.
 var errConsumerGone = errors.New("agentcore: stream consumer closed")
 
-// ErrToolCallCutOff ends a run whose model stopped part way through a tool
-// call without saying why, and is the result of every call dropped that way.
-var ErrToolCallCutOff = errors.New("the reply was cut off before this call was complete, so it did not run")
-
 // DefaultStepLimit is the number of model steps (tool-call rounds) [Run]
 // allows before it stops gracefully. It is used when [LoopOptions].StepLimit
 // is zero.
@@ -170,10 +166,6 @@ func (r *run) drive() {
 		// incomplete. Finish rather than execute them.
 		if reason == FinishLength || reason == FinishContextLength || reason == FinishUnknown {
 			if !r.skipTools(toolCalls) {
-				return
-			}
-			if reason == FinishUnknown {
-				r.emitError(ErrToolCallCutOff)
 				return
 			}
 			r.emit(StreamPart{Kind: StreamPartFinish, FinishReason: reason, TotalUsage: r.total})
@@ -341,7 +333,13 @@ func (r *run) executeTools(toolCalls []ToolCall) ([]ContentPart, bool) {
 
 func (r *run) skipTools(toolCalls []ToolCall) bool {
 	for _, call := range toolCalls {
-		res := ToolResult{ToolCallID: call.ID, Name: call.Name, Content: ErrToolCallCutOff.Error(), IsError: true}
+		res := ToolResult{
+			ToolCallID: call.ID,
+			Name:       call.Name,
+			Content:    "the reply was cut off before this call was complete, so it did not run",
+			IsError:    true,
+			NotRun:     true,
+		}
 		if !r.emit(StreamPart{Kind: StreamPartToolResult, ToolResult: &res}) {
 			return false
 		}

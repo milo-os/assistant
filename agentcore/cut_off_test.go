@@ -3,7 +3,6 @@ package agentcore
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 )
 
@@ -30,18 +29,14 @@ func TestCutOffToolCallNeverRuns(t *testing.T) {
 					result = p.ToolResult
 				}
 			}
-			if result == nil || !result.IsError || result.ToolCallID != "c1" {
+			if result == nil || !result.IsError || !result.NotRun || result.ToolCallID != "c1" {
 				t.Fatalf("tool result = %+v, want an error for c1", result)
 			}
 			fin := terminal(t, parts)
 			if fin.TotalUsage.Output != 4 {
 				t.Fatalf("usage = %+v", fin.TotalUsage)
 			}
-			if reason == FinishUnknown {
-				if fin.Kind != StreamPartError || !errors.Is(fin.Err, ErrToolCallCutOff) {
-					t.Fatalf("ended with %v %v, want ErrToolCallCutOff", fin.Kind, fin.Err)
-				}
-			} else if fin.Kind != StreamPartFinish || fin.FinishReason != reason {
+			if fin.Kind != StreamPartFinish || fin.FinishReason != reason {
 				t.Fatalf("ended with %v %q, want %q", fin.Kind, fin.FinishReason, reason)
 			}
 		})

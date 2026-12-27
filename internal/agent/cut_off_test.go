@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"strings"
 	"testing"
@@ -78,6 +79,45 @@ func TestEmptyCutOffReplyHasItsOwnMessage(t *testing.T) {
 				t.Fatalf("result = %+v, want failed %q", res, shown)
 			}
 		})
+	}
+}
+
+func TestNextTurnKnowsWhichActionDidNotRun(t *testing.T) {
+	call := agentcore.StreamPart{Kind: agentcore.StreamPartToolCall,
+		ToolCall: &agentcore.ToolCall{ID: "c1", Name: "resources_apply", Input: json.RawMessage(`{"manifests":["kind: Wor`)}}
+	text := agentcore.StreamPart{Kind: agentcore.StreamPartTextDelta, Text: "Applying it now."}
+	record := notRunText([]string{"resources_apply"})
+	params := Params{UserText: "apply it", ProjectName: "demo-project", ContextID: "ctx-1"}
+
+	for _, reason := range []agentcore.FinishReason{agentcore.FinishLength, agentcore.FinishContextLength, agentcore.FinishUnknown} {
+		for name, c := range map[string]struct {
+			parts  []agentcore.StreamPart
+			stored string
+		}{
+			"after text": {[]agentcore.StreamPart{text, call}, text.Text + "\n\n" + record},
+			"alone":      {[]agentcore.StreamPart{call}, record},
+		} {
+			t.Run(string(reason)+" "+name, func(t *testing.T) {
+				reply := append(append([]agentcore.StreamPart{}, c.parts...),
+					agentcore.StreamPart{Kind: agentcore.StreamPartStepFinish, FinishReason: reason})
+				model := &scriptedModel{script: []scriptedReply{{parts: reply}, textReply("ok")}}
+				conv := New(Deps{Model: model, ModelMode: "mock", Emitter: noopEmitter(), History: history.NewMemoryStore()})
+
+				res := runTurn(t, conv, params)
+				if res.State != StateCompleted || res.Notice != noticeNotRun || strings.Contains(res.Text, record) {
+					t.Fatalf("result = %+v", res)
+				}
+				next := params
+				next.UserText = "continue"
+				runTurn(t, conv, next)
+				if len(model.requests) != 2 {
+					t.Fatalf("got %d model calls, want 2", len(model.requests))
+				}
+				if got := model.requests[1].Messages[1].Content[0].Text; got != c.stored {
+					t.Fatalf("the model saw %q, want %q", got, c.stored)
+				}
+			})
+		}
 	}
 }
 
