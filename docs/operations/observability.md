@@ -49,7 +49,7 @@ connection, does not log it.
 | `provider` | The API spoken: `openai-compatible` (gateway mode) or `anthropic` |
 | `modelId` | The model asked for |
 | `status` | HTTP status. `200` means the rejection arrived inside the stream |
-| `requestId` | The provider's or gateway's request ID, to quote to their support |
+| `requestId` | The provider's or gateway's request ID, to quote to their support. `other` when it is neither `req_` and letters or digits nor a UUID |
 | `errorType`, `errorCode`, `param` | The provider's values when they are documented ones, `other` when they are not, empty when absent |
 | `messageLength` | Length in bytes of the provider's message |
 | `class` | How the assistant classified it: `rate-limited`, `overloaded`, `transient`, `auth`, `invalid-request`, `context-length` or `upstream` |

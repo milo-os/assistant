@@ -489,6 +489,7 @@ func TestClassifiesErrorsReportedInsideAStream(t *testing.T) {
 func notTooLong() map[string]string {
 	return map[string]string{
 		"output limit":  `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 100000 > 8192, which is the maximum allowed number of output tokens"}}`,
+		"Gemini output": `{"error":{"message":"max_tokens is above the maximum number of tokens allowed for output (65536)","code":400}}`,
 		"quota":         `{"error":{"message":"You exceeded your current quota, please check the maximum tokens on your plan","type":"insufficient_quota","code":"insufficient_quota"}}`,
 		"tokens/minute": `{"error":{"message":"Rate limit reached: maximum tokens per minute (TPM) for this context length","type":"tokens","code":"rate_limit_exceeded"}}`,
 		"throttling":    `{"error":{"message":"Too many tokens, the maximum was reached","type":"ThrottlingException"}}`,
@@ -550,7 +551,7 @@ func TestDescribesRejectionsWithoutTheProvidersWords(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var hits int
-			srv := errorServer(t, 400, body, map[string]string{"Request-Id": "req_1"}, &hits)
+			srv := errorServer(t, 400, body, map[string]string{"Request-Id": "req_011CSHoEeqs5C35K2UUqR7Fy"}, &hits)
 			defer srv.Close()
 
 			err := streamErr(t, New(Options{ModelID: "m", BaseURL: srv.URL}))
@@ -558,7 +559,7 @@ func TestDescribesRejectionsWithoutTheProvidersWords(t *testing.T) {
 			if !errors.As(err, &me) || me.Provider == nil {
 				t.Fatalf("no provider failure on %v", err)
 			}
-			if p := me.Provider; p.RequestID != "req_1" || p.Status != 400 || p.MessageLength != len(providerWords) {
+			if p := me.Provider; p.RequestID != "req_011CSHoEeqs5C35K2UUqR7Fy" || p.Status != 400 || p.MessageLength != len(providerWords) {
 				t.Fatalf("failure = %+v", *p)
 			}
 			if err.Error() != "Anthropic API error: 400 Bad Request" {

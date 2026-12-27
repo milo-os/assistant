@@ -15,7 +15,7 @@ const (
 	unlisted     = "other"
 )
 
-var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+var requestIDPattern = regexp.MustCompile(`^(req_[A-Za-z0-9]{20,40}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$`)
 
 // ProviderFailure describes a request a model provider rejected. It never
 // holds the provider's own words, which can repeat the prompt or a credential:
@@ -108,7 +108,8 @@ func saysTooLong(text string) bool {
 	return strings.Contains(text, "context_length_exceeded") ||
 		strings.Contains(text, "maximum context length") ||
 		strings.Contains(text, "prompt is too long") ||
-		strings.Contains(text, "exceed context limit")
+		strings.Contains(text, "exceed context limit") ||
+		strings.Contains(text, "exceeds the maximum number of tokens allowed")
 }
 
 func listed(value string, known map[string]bool) string {

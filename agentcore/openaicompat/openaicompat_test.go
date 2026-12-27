@@ -542,6 +542,7 @@ func TestClassifiesErrorsReportedInsideAStream(t *testing.T) {
 		{"code", `data: {"error":{"message":"Bad request","type":"invalid_request_error","code":"context_length_exceeded"}}` + "\n\n", agentcore.ErrClassContextLength},
 		{"message with a numeric code", `data: {"error":{"message":"This model's maximum context length is 128000 tokens","type":"BadRequestError","code":400}}` + "\n\n", agentcore.ErrClassContextLength},
 		{"named event after text", chunk + `event: error` + "\n" + `data: {"error":{"message":"maximum context length exceeded"}}` + "\n\n", agentcore.ErrClassContextLength},
+		{"Gemini wording", `data: {"error":{"message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).","code":400}}` + "\n\n", agentcore.ErrClassContextLength},
 		{"error as text", `data: {"error":"maximum context length exceeded"}` + "\n\n", agentcore.ErrClassContextLength},
 		{"token rate limit", `data: {"error":{"message":"Reached the maximum tokens per minute","type":"tokens","code":"rate_limit_exceeded"}}` + "\n\n", agentcore.ErrClassUpstream},
 		{"unrelated", `data: {"error":{"message":"private words","type":"server_error"}}` + "\n\n", agentcore.ErrClassUpstream},
@@ -577,6 +578,7 @@ func TestClassifiesErrorsReportedInsideAStream(t *testing.T) {
 func notTooLong() map[string]string {
 	return map[string]string{
 		"output limit":  `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 100000 > 8192, which is the maximum allowed number of output tokens"}}`,
+		"Gemini output": `{"error":{"message":"max_tokens is above the maximum number of tokens allowed for output (65536)","code":400}}`,
 		"quota":         `{"error":{"message":"You exceeded your current quota, please check the maximum tokens on your plan","type":"insufficient_quota","code":"insufficient_quota"}}`,
 		"tokens/minute": `{"error":{"message":"Rate limit reached: maximum tokens per minute (TPM) for this context length","type":"tokens","code":"rate_limit_exceeded"}}`,
 		"throttling":    `{"error":{"message":"Too many tokens, the maximum was reached","type":"ThrottlingException"}}`,
@@ -627,12 +629,14 @@ func TestDescribesRejectionsWithoutTheProvidersWords(t *testing.T) {
 			agentcore.ProviderFailure{Code: "model_not_found", MessageLength: 13}},
 		{"plain text", `private words`, badRequest, agentcore.ErrClassInvalidRequest, agentcore.ProviderFailure{MessageLength: 13}},
 		{"error as text", `{"error":"private words"}`, badRequest, agentcore.ErrClassInvalidRequest, agentcore.ProviderFailure{MessageLength: 13}},
+		{"Gemini wording", `{"error":{"message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).","code":400}}`, tooLong, agentcore.ErrClassContextLength,
+			agentcore.ProviderFailure{Code: "400", MessageLength: 87}},
 		{"error as text, too long", `{"error":"maximum context length exceeded"}`, tooLong, agentcore.ErrClassContextLength, agentcore.ProviderFailure{MessageLength: 31}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			var hits int
-			srv := errorServer(t, 400, c.body, map[string]string{"X-Request-Id": "req_1"}, &hits)
+			srv := errorServer(t, 400, c.body, map[string]string{"X-Request-Id": "req_011CSHoEeqs5C35K2UUqR7Fy"}, &hits)
 			defer srv.Close()
 
 			err := streamErr(t, New(Options{ModelID: "patch-stub-v1", BaseURL: srv.URL}))
@@ -640,7 +644,7 @@ func TestDescribesRejectionsWithoutTheProvidersWords(t *testing.T) {
 			if !errors.As(err, &me) || me.Provider == nil {
 				t.Fatalf("no provider failure on %v", err)
 			}
-			c.want.Provider, c.want.Status, c.want.RequestID = fromProvider, 400, "req_1"
+			c.want.Provider, c.want.Status, c.want.RequestID = fromProvider, 400, "req_011CSHoEeqs5C35K2UUqR7Fy"
 			if *me.Provider != c.want {
 				t.Fatalf("failure = %+v, want %+v", *me.Provider, c.want)
 			}
