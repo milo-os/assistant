@@ -28,7 +28,14 @@ import (
 	"github.com/milo-os/assistant/agentcore"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/shared"
+)
+
+const (
+	providerName    = "openai-compatible"
+	requestIDHeader = "X-Request-Id"
+	streamSummary   = "OpenAI API error while streaming"
 )
 
 // Options configures a [Model]. ModelID and BaseURL are required. APIKey is
@@ -183,7 +190,7 @@ func (m *Model) Stream(ctx context.Context, req agentcore.Request) (agentcore.St
 			}
 		}
 		if err := stream.Err(); err != nil {
-			send(agentcore.StreamPart{Kind: agentcore.StreamPartError, FinishReason: agentcore.FinishError, Err: classify(err)})
+			send(agentcore.StreamPart{Kind: agentcore.StreamPartError, FinishReason: agentcore.FinishError, Err: classify(err, httpRes)})
 			return
 		}
 		if !sawChunk {
@@ -229,24 +236,52 @@ func (m *Model) Stream(ctx context.Context, req agentcore.Request) (agentcore.St
 // 529 retryable; 401/403 auth; 413 or a length-flavored 400 context-length;
 // other 400 invalid-request); a bare transport failure (connection reset,
 // timeout, unexpected EOF) is treated as transient and retryable.
-func classify(err error) error {
+//
+// Nothing the provider wrote reaches the error's text. res is the response the
+// client received, or nil.
+func classify(err error, res *http.Response) error {
 	if err == nil || isCancellation(err) {
 		return err
 	}
 	var apiErr *openai.Error
 	if errors.As(err, &apiErr) {
-		retryAfter := agentcore.RetryAfterFromHeader(headerOf(apiErr.Response))
-		class := agentcore.ClassifyStatus(apiErr.StatusCode, looksLikeContextLength(apiErr.RawJSON()))
-		if class == agentcore.ErrClassContextLength {
-			return agentcore.NewModelError(class, retryAfter,
-				fmt.Errorf("openaicompat: request exceeds the model context window (HTTP %d) — trim the conversation history: %w", apiErr.StatusCode, err))
+		return rejected(apiErr.Response, agentcore.ReadErrorBody(apiErr.Response))
+	}
+	var streamErr *ssestream.StreamError
+	if errors.As(err, &streamErr) {
+		failure, tooLong := agentcore.ReadProviderFailure(providerName, http.StatusOK, headerOf(res).Get(requestIDHeader), streamErr.Event.Data)
+		switch {
+		case tooLong:
+			return agentcore.NewProviderError(agentcore.ErrClassContextLength, nil, "openaicompat: request exceeds the model context window — trim the conversation history: "+streamSummary, failure)
+		case isTransientNetwork(err):
+			return agentcore.NewProviderError(agentcore.ErrClassTransient, nil, streamSummary, failure)
+		default:
+			return agentcore.NewProviderError(agentcore.ErrClassUpstream, nil, streamSummary, failure)
 		}
-		return agentcore.NewModelError(class, retryAfter, err)
 	}
+	if res != nil && res.StatusCode >= http.StatusBadRequest {
+		if body := agentcore.ReadErrorBody(res); len(body) > 0 {
+			return rejected(res, body)
+		}
+	}
+	class := agentcore.ErrClassUpstream
 	if isTransientNetwork(err) {
-		return agentcore.NewModelError(agentcore.ErrClassTransient, 0, err)
+		class = agentcore.ErrClassTransient
 	}
-	return agentcore.NewModelError(agentcore.ErrClassUpstream, 0, err)
+	if res != nil && res.StatusCode < http.StatusBadRequest {
+		err = errors.New(streamSummary)
+	}
+	return agentcore.NewModelError(class, 0, err)
+}
+
+func rejected(res *http.Response, body []byte) error {
+	failure, tooLong := agentcore.ReadProviderFailure(providerName, res.StatusCode, res.Header.Get(requestIDHeader), body)
+	class := agentcore.ClassifyStatus(res.StatusCode, tooLong)
+	summary := strings.TrimSpace(fmt.Sprintf("OpenAI API error: %d %s", res.StatusCode, http.StatusText(res.StatusCode)))
+	if class == agentcore.ErrClassContextLength {
+		summary = fmt.Sprintf("openaicompat: request exceeds the model context window (HTTP %d) — trim the conversation history: %s", res.StatusCode, summary)
+	}
+	return agentcore.NewProviderError(class, res.Header, summary, failure)
 }
 
 // isCancellation reports a context cancellation or deadline expiry, which the
@@ -267,16 +302,6 @@ func isTransientNetwork(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "connection reset") || strings.Contains(msg, "connection refused") || strings.Contains(msg, "EOF")
-}
-
-// looksLikeContextLength recognizes a length/oversize failure a 400 does not
-// reveal by status code alone (OpenAI-compatible endpoints report
-// "context_length_exceeded" / "maximum context length").
-func looksLikeContextLength(msg string) bool {
-	m := strings.ToLower(msg)
-	return strings.Contains(m, "context_length_exceeded") ||
-		strings.Contains(m, "context") && strings.Contains(m, "length") ||
-		strings.Contains(m, "maximum") && strings.Contains(m, "token")
 }
 
 // headerOf safely reads the header off a possibly-nil response.

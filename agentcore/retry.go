@@ -65,6 +65,25 @@ func (c ErrorClass) Retryable() bool {
 	}
 }
 
+func (c ErrorClass) String() string {
+	switch c {
+	case ErrClassRateLimited:
+		return "rate-limited"
+	case ErrClassOverloaded:
+		return "overloaded"
+	case ErrClassTransient:
+		return "transient"
+	case ErrClassAuth:
+		return "auth"
+	case ErrClassInvalidRequest:
+		return "invalid-request"
+	case ErrClassContextLength:
+		return "context-length"
+	default:
+		return "upstream"
+	}
+}
+
 // ModelError wraps a provider failure with its [ErrorClass] and an optional
 // server-supplied Retry-After hint. Adapters return one of these from a failed
 // Stream so the loop can classify the failure without importing any provider
@@ -79,6 +98,9 @@ type ModelError struct {
 	RetryAfter time.Duration
 	// Err is the underlying provider/transport error.
 	Err error
+	// Provider describes the rejection when the provider answered at all. Err
+	// then holds a fixed summary and none of the provider's own words.
+	Provider *ProviderFailure
 }
 
 func (e *ModelError) Error() string { return e.Err.Error() }

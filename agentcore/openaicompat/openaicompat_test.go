@@ -419,7 +419,7 @@ func TestClassifyHonorsRetryAfterHeader(t *testing.T) {
 // returned unchanged (never a retryable ModelError), so the loop ends canceled.
 func TestClassifyPassesThroughCancellation(t *testing.T) {
 	for _, cancelErr := range []error{context.Canceled, context.DeadlineExceeded} {
-		got := classify(cancelErr)
+		got := classify(cancelErr, nil)
 		if !errors.Is(got, cancelErr) {
 			t.Fatalf("classify(%v) = %v, want the cancellation passed through", cancelErr, got)
 		}
@@ -428,7 +428,7 @@ func TestClassifyPassesThroughCancellation(t *testing.T) {
 			t.Fatalf("cancellation must not become a ModelError, got class %v", me.Class)
 		}
 	}
-	if _, isModelErr := classify(fmt.Errorf("do request: %w", context.Canceled)).(*agentcore.ModelError); isModelErr {
+	if _, isModelErr := classify(fmt.Errorf("do request: %w", context.Canceled), nil).(*agentcore.ModelError); isModelErr {
 		t.Fatal("a wrapped cancellation must not be classified as a retryable ModelError")
 	}
 }
@@ -529,5 +529,124 @@ func TestStreamGatewayModeTokenFileUnreadable(t *testing.T) {
 	}
 	if cap.headers != nil {
 		t.Error("no request should have been sent without a token")
+	}
+}
+
+func TestClassifiesErrorsReportedInsideAStream(t *testing.T) {
+	const chunk = `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hel"}}]}` + "\n\n"
+	cases := []struct {
+		name string
+		sse  string
+		want agentcore.ErrorClass
+	}{
+		{"code", `data: {"error":{"message":"Bad request","type":"invalid_request_error","code":"context_length_exceeded"}}` + "\n\n", agentcore.ErrClassContextLength},
+		{"message with a numeric code", `data: {"error":{"message":"This model's maximum context length is 128000 tokens","type":"BadRequestError","code":400}}` + "\n\n", agentcore.ErrClassContextLength},
+		{"named event after text", chunk + `event: error` + "\n" + `data: {"error":{"message":"maximum context length exceeded"}}` + "\n\n", agentcore.ErrClassContextLength},
+		{"error as text", `data: {"error":"maximum context length exceeded"}` + "\n\n", agentcore.ErrClassContextLength},
+		{"token rate limit", `data: {"error":{"message":"Reached the maximum tokens per minute","type":"tokens","code":"rate_limit_exceeded"}}` + "\n\n", agentcore.ErrClassUpstream},
+		{"unrelated", `data: {"error":{"message":"private words","type":"server_error"}}` + "\n\n", agentcore.ErrClassUpstream},
+		{"unexpected EOF", `data: {"error":{"message":"private words: unexpected EOF"}}` + "\n\n", agentcore.ErrClassTransient},
+		{"connection reset", `data: {"error":{"message":"read: connection reset by peer"}}` + "\n\n", agentcore.ErrClassTransient},
+		{"connection refused", `data: {"error":"dial tcp: connection refused"}` + "\n\n", agentcore.ErrClassTransient},
+		{"malformed chunk", `data: private words` + "\n\n", agentcore.ErrClassUpstream},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var hits int
+			srv := errorServer(t, 200, c.sse, map[string]string{"Content-Type": "text/event-stream"}, &hits)
+			defer srv.Close()
+
+			err := streamErr(t, New(Options{ModelID: "patch-stub-v1", BaseURL: srv.URL}))
+			var me *agentcore.ModelError
+			if !errors.As(err, &me) {
+				t.Fatalf("not a ModelError: %v", err)
+			}
+			if me.Class != c.want {
+				t.Fatalf("class = %v, want %v", me.Class, c.want)
+			}
+			if tooLong := strings.Contains(err.Error(), "context window"); tooLong != (c.want == agentcore.ErrClassContextLength) {
+				t.Fatalf("unexpected advice in %q", err.Error())
+			}
+			if strings.Contains(err.Error(), "private words") {
+				t.Fatalf("error text repeats the provider: %q", err.Error())
+			}
+		})
+	}
+}
+
+func notTooLong() map[string]string {
+	return map[string]string{
+		"output limit":  `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 100000 > 8192, which is the maximum allowed number of output tokens"}}`,
+		"quota":         `{"error":{"message":"You exceeded your current quota, please check the maximum tokens on your plan","type":"insufficient_quota","code":"insufficient_quota"}}`,
+		"tokens/minute": `{"error":{"message":"Rate limit reached: maximum tokens per minute (TPM) for this context length","type":"tokens","code":"rate_limit_exceeded"}}`,
+		"throttling":    `{"error":{"message":"Too many tokens, the maximum was reached","type":"ThrottlingException"}}`,
+	}
+}
+
+func TestOrdinaryFailuresAreNotTooLong(t *testing.T) {
+	for name, body := range notTooLong() {
+		for _, status := range []int{200, 400} {
+			t.Run(fmt.Sprintf("%s %d", name, status), func(t *testing.T) {
+				headers, reply, want := map[string]string(nil), body, agentcore.ErrClassInvalidRequest
+				if status == 200 {
+					headers = map[string]string{"Content-Type": "text/event-stream"}
+					reply = "event: error\ndata: " + body + "\n\n"
+					want = agentcore.ErrClassUpstream
+				}
+				var hits int
+				srv := errorServer(t, status, reply, headers, &hits)
+				defer srv.Close()
+
+				err := streamErr(t, New(Options{ModelID: "m", BaseURL: srv.URL}))
+				var me *agentcore.ModelError
+				if !errors.As(err, &me) || me.Provider == nil {
+					t.Fatalf("no provider failure on %v", err)
+				}
+				if me.Class != want {
+					t.Fatalf("class = %v, want %v", me.Class, want)
+				}
+			})
+		}
+	}
+}
+
+func TestDescribesRejectionsWithoutTheProvidersWords(t *testing.T) {
+	const badRequest = "OpenAI API error: 400 Bad Request"
+	const tooLong = "openaicompat: request exceeds the model context window (HTTP 400) — trim the conversation history: " + badRequest
+	const fromProvider = "openai-compatible"
+	cases := []struct {
+		name, body, text string
+		class            agentcore.ErrorClass
+		want             agentcore.ProviderFailure
+	}{
+		{"documented values", `{"error":{"message":"private words","type":"invalid_request_error","code":"unsupported_parameter","param":"messages[3].content"}}`, badRequest, agentcore.ErrClassInvalidRequest,
+			agentcore.ProviderFailure{Type: "invalid_request_error", Code: "unsupported_parameter", Param: "messages", MessageLength: 13}},
+		{"undocumented values", `{"error":{"message":"private words","type":"private","code":"words","param":"private.words"}}`, badRequest, agentcore.ErrClassInvalidRequest,
+			agentcore.ProviderFailure{Type: "other", Code: "other", Param: "other", MessageLength: 13}},
+		{"no envelope", `{"message":"private words","code":"model_not_found"}`, badRequest, agentcore.ErrClassInvalidRequest,
+			agentcore.ProviderFailure{Code: "model_not_found", MessageLength: 13}},
+		{"plain text", `private words`, badRequest, agentcore.ErrClassInvalidRequest, agentcore.ProviderFailure{MessageLength: 13}},
+		{"error as text", `{"error":"private words"}`, badRequest, agentcore.ErrClassInvalidRequest, agentcore.ProviderFailure{MessageLength: 13}},
+		{"error as text, too long", `{"error":"maximum context length exceeded"}`, tooLong, agentcore.ErrClassContextLength, agentcore.ProviderFailure{MessageLength: 31}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var hits int
+			srv := errorServer(t, 400, c.body, map[string]string{"X-Request-Id": "req_1"}, &hits)
+			defer srv.Close()
+
+			err := streamErr(t, New(Options{ModelID: "patch-stub-v1", BaseURL: srv.URL}))
+			var me *agentcore.ModelError
+			if !errors.As(err, &me) || me.Provider == nil {
+				t.Fatalf("no provider failure on %v", err)
+			}
+			c.want.Provider, c.want.Status, c.want.RequestID = fromProvider, 400, "req_1"
+			if *me.Provider != c.want {
+				t.Fatalf("failure = %+v, want %+v", *me.Provider, c.want)
+			}
+			if me.Class != c.class || err.Error() != c.text {
+				t.Fatalf("class = %v, text = %q", me.Class, err.Error())
+			}
+		})
 	}
 }

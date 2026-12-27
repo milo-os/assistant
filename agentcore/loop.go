@@ -68,6 +68,9 @@ type LoopOptions struct {
 	// method on [Tool] because wrappers (tracing, gating) would hide such a
 	// method. Optional.
 	EndsTurn func(ToolResult) bool
+	// OnAttemptError, if set, is called for every failed model attempt, once
+	// the loop knows whether it retries. Optional.
+	OnAttemptError func(err error, retrying bool)
 }
 
 // Run drives opts.Model through the tool-use loop and returns a
@@ -214,14 +217,23 @@ func (r *run) runStep(messages []Message, toolDefs []ToolDefinition) (text strin
 		// committed and only while attempts remain.
 		if !streamed && attempt < maxRetries && isRetryable(err) {
 			if r.backoff(attempt, err) {
+				r.attemptError(err, true)
 				continue
 			}
+			r.attemptError(err, false)
 			// The context was canceled/expired while backing off.
 			r.emitError(r.ctx.Err())
 			return "", nil, Usage{}, "", false
 		}
+		r.attemptError(err, false)
 		r.emitError(err)
 		return "", nil, Usage{}, "", false
+	}
+}
+
+func (r *run) attemptError(err error, retrying bool) {
+	if r.opts.OnAttemptError != nil {
+		r.opts.OnAttemptError(err, retrying)
 	}
 }
 

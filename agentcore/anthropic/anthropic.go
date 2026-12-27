@@ -27,6 +27,12 @@ import (
 // one (the Anthropic API requires the field).
 const DefaultMaxTokens = 4096
 
+const (
+	providerName    = "anthropic"
+	requestIDHeader = "Request-Id"
+	streamSummary   = "Anthropic API error while streaming"
+)
+
 // Options configures a [Model]. ModelID is required. APIKey enables the
 // standard Anthropic endpoint; leave it empty (and set BaseURL) to route
 // through a gateway that injects the upstream credential itself, in which
@@ -114,7 +120,7 @@ func (m *Model) Stream(ctx context.Context, req agentcore.Request) (agentcore.St
 			sawEvent = true
 			event := stream.Current()
 			if err := acc.Accumulate(event); err != nil {
-				send(agentcore.StreamPart{Kind: agentcore.StreamPartError, FinishReason: agentcore.FinishError, Err: err})
+				send(agentcore.StreamPart{Kind: agentcore.StreamPartError, FinishReason: agentcore.FinishError, Err: classify(err, httpRes)})
 				return
 			}
 			if delta, ok := textDelta(event); ok {
@@ -124,7 +130,7 @@ func (m *Model) Stream(ctx context.Context, req agentcore.Request) (agentcore.St
 			}
 		}
 		if err := stream.Err(); err != nil {
-			send(agentcore.StreamPart{Kind: agentcore.StreamPartError, FinishReason: agentcore.FinishError, Err: classify(err)})
+			send(agentcore.StreamPart{Kind: agentcore.StreamPartError, FinishReason: agentcore.FinishError, Err: classify(err, httpRes)})
 			return
 		}
 		if !sawEvent {
@@ -193,24 +199,55 @@ func mapUsage(u anthropic.Usage) agentcore.Usage {
 // 529 retryable; 401/403 auth; 413 or a length-flavored 400 context-length;
 // other 400 invalid-request); a bare transport failure (connection reset,
 // timeout, unexpected EOF) is treated as transient and retryable.
-func classify(err error) error {
+//
+// Nothing the provider wrote reaches the error's text. res is the response the
+// client received, or nil.
+func classify(err error, res *http.Response) error {
 	if err == nil || isCancellation(err) {
 		return err
 	}
 	var apiErr *anthropic.Error
 	if errors.As(err, &apiErr) {
-		retryAfter := agentcore.RetryAfterFromHeader(headerOf(apiErr.Response))
-		class := agentcore.ClassifyStatus(apiErr.StatusCode, looksLikeContextLength(err.Error()))
-		if class == agentcore.ErrClassContextLength {
-			return agentcore.NewModelError(class, retryAfter,
-				fmt.Errorf("anthropic: request exceeds the model context window (HTTP %d) — trim the conversation history: %w", apiErr.StatusCode, err))
+		return rejected(apiErr.StatusCode, headerOf(apiErr.Response), []byte(apiErr.RawJSON()))
+	}
+	if res != nil && res.StatusCode >= http.StatusBadRequest {
+		if body := agentcore.ReadErrorBody(res); len(body) > 0 {
+			return rejected(res.StatusCode, res.Header, body)
 		}
-		return agentcore.NewModelError(class, retryAfter, err)
 	}
+	class := agentcore.ErrClassUpstream
 	if isTransientNetwork(err) {
-		return agentcore.NewModelError(agentcore.ErrClassTransient, 0, err)
+		class = agentcore.ErrClassTransient
 	}
-	return agentcore.NewModelError(agentcore.ErrClassUpstream, 0, err)
+	if res != nil && res.StatusCode < http.StatusBadRequest {
+		if body, found := strings.CutPrefix(err.Error(), "received error while streaming: "); found {
+			failure, tooLong := agentcore.ReadProviderFailure(providerName, res.StatusCode, res.Header.Get(requestIDHeader), []byte(body))
+			if !tooLong {
+				return agentcore.NewProviderError(class, nil, streamSummary, failure)
+			}
+			return rejected(res.StatusCode, res.Header, []byte(body))
+		}
+		err = errors.New(streamSummary)
+	}
+	return agentcore.NewModelError(class, 0, err)
+}
+
+func rejected(status int, header http.Header, body []byte) error {
+	failure, tooLong := agentcore.ReadProviderFailure(providerName, status, header.Get(requestIDHeader), body)
+	class := agentcore.ClassifyStatus(status, tooLong)
+	summary := strings.TrimSpace(fmt.Sprintf("Anthropic API error: %d %s", status, http.StatusText(status)))
+	where := fmt.Sprintf(" (HTTP %d)", status)
+	if status == http.StatusOK {
+		summary = streamSummary
+		where = ""
+		if tooLong {
+			class = agentcore.ErrClassContextLength
+		}
+	}
+	if class == agentcore.ErrClassContextLength {
+		summary = fmt.Sprintf("anthropic: request exceeds the model context window%s — trim the conversation history: %s", where, summary)
+	}
+	return agentcore.NewProviderError(class, header, summary, failure)
 }
 
 // isCancellation reports a context cancellation or deadline expiry, which the
@@ -231,15 +268,6 @@ func isTransientNetwork(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "connection reset") || strings.Contains(msg, "connection refused") || strings.Contains(msg, "EOF")
-}
-
-// looksLikeContextLength recognizes a length/oversize failure a 400 does not
-// reveal by status code alone.
-func looksLikeContextLength(msg string) bool {
-	m := strings.ToLower(msg)
-	return strings.Contains(m, "context") && strings.Contains(m, "length") ||
-		strings.Contains(m, "prompt is too long") ||
-		strings.Contains(m, "maximum") && strings.Contains(m, "token")
 }
 
 // headerOf safely reads the header off a possibly-nil response.
