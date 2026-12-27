@@ -159,7 +159,8 @@ const (
 	FinishContextLength FinishReason = "context-length"
 	// FinishUnknown means the provider gave no stop reason, or one that is
 	// not a normal end of turn, such as a refusal. The run still ends as it
-	// does for [FinishStop].
+	// does for [FinishStop], except that pending tool calls may be truncated,
+	// so they fail the run rather than execute.
 	FinishUnknown FinishReason = "unknown"
 	// FinishStepLimit means the loop reached its configured step limit and
 	// stopped gracefully (loop rule 3).
