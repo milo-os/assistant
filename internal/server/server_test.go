@@ -332,6 +332,41 @@ func TestSendMessage(t *testing.T) {
 	}
 }
 
+func TestSendMessage_ServesAnyRequestedVersion(t *testing.T) {
+	srv := newTestServer(t)
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": "v", "method": "SendMessage",
+		"params": sendMessageParams(project, "hi"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"", "0.3", "1.0"} {
+		t.Run("version "+version, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, srv.URL+"/a2a", bytes.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+goodToken)
+			if version != "" {
+				req.Header.Set(a2a.SvcParamVersion, version)
+			}
+			res, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := decodeRPC(t, res)
+			if r.Error != nil {
+				t.Fatalf("unexpected error: %+v", r.Error)
+			}
+			if state := r.task(t).Status.State; state != a2a.TaskStateCompleted {
+				t.Errorf("state = %q, want completed", state)
+			}
+		})
+	}
+}
+
 func TestSendMessage_MissingProjectNameIsInvalidParams(t *testing.T) {
 	srv := newTestServer(t)
 	res := rpc(t, srv, goodToken, "SendMessage", sendMessageParams("", "hi"), "x")
