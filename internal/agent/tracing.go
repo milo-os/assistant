@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"time"
 
@@ -71,8 +72,8 @@ func (m *tracingModel) Stream(ctx context.Context, req agentcore.Request) (agent
 }
 
 // tracingStreamReader ends its model.stream span once the wrapped stream is
-// exhausted (Recv returns io.EOF or a terminal error) or explicitly Closed,
-// whichever happens first, and at that same moment records one
+// exhausted (Recv returns io.EOF, a terminal error or an error part) or
+// explicitly Closed, whichever happens first, and at that same moment records one
 // assistant_model_call_duration_seconds observation. It is not safe for
 // concurrent use, matching [agentcore.StreamReader]'s existing
 // single-consumer contract.
@@ -86,10 +87,24 @@ type tracingStreamReader struct {
 
 func (r *tracingStreamReader) Recv() (agentcore.StreamPart, error) {
 	part, err := r.inner.Recv()
-	if err != nil {
+	switch {
+	case err != nil:
 		r.endSpan(err)
+	case part.Kind == agentcore.StreamPartError:
+		r.endSpan(streamFailure(part.Err))
 	}
 	return part, err
+}
+
+func streamFailure(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return nil
+	case err == nil:
+		return errors.New("model call failed")
+	default:
+		return err
+	}
 }
 
 func (r *tracingStreamReader) Close() error {
