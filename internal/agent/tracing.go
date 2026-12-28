@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"time"
 
@@ -64,15 +65,15 @@ func (m *tracingModel) Stream(ctx context.Context, req agentcore.Request) (agent
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		span.End()
-		m.metrics.RecordModelCall("error", time.Since(start))
+		m.metrics.RecordModelCall(failedOutcome(err), time.Since(start))
 		return nil, err
 	}
 	return &tracingStreamReader{inner: reader, span: span, metrics: m.metrics, start: start}, nil
 }
 
 // tracingStreamReader ends its model.stream span once the wrapped stream is
-// exhausted (Recv returns io.EOF or a terminal error) or explicitly Closed,
-// whichever happens first, and at that same moment records one
+// exhausted (Recv returns io.EOF, a terminal error or an error part) or
+// explicitly Closed, whichever happens first, and at that same moment records one
 // assistant_model_call_duration_seconds observation. It is not safe for
 // concurrent use, matching [agentcore.StreamReader]'s existing
 // single-consumer contract.
@@ -81,15 +82,40 @@ type tracingStreamReader struct {
 	span    trace.Span
 	metrics *appmetrics.Metrics
 	start   time.Time
+	finish  agentcore.FinishReason
 	ended   bool
 }
 
 func (r *tracingStreamReader) Recv() (agentcore.StreamPart, error) {
 	part, err := r.inner.Recv()
-	if err != nil {
+	switch {
+	case err != nil:
 		r.endSpan(err)
+	case part.Kind == agentcore.StreamPartStepFinish:
+		r.finish = part.FinishReason
+	case part.Kind == agentcore.StreamPartError:
+		r.endSpan(streamFailure(part.Err))
 	}
 	return part, err
+}
+
+func streamFailure(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return nil
+	case err == nil:
+		return errors.New("model call failed")
+	default:
+		return err
+	}
+}
+
+func failedOutcome(err error) string {
+	var me *agentcore.ModelError
+	if errors.As(err, &me) && me.Class == agentcore.ErrClassContextLength {
+		return string(agentcore.FinishContextLength)
+	}
+	return "error"
 }
 
 func (r *tracingStreamReader) Close() error {
@@ -104,10 +130,13 @@ func (r *tracingStreamReader) endSpan(err error) {
 	}
 	r.ended = true
 	outcome := "success"
+	if r.finish == agentcore.FinishLength || r.finish == agentcore.FinishContextLength {
+		outcome = string(r.finish)
+	}
 	if err != nil && err != io.EOF {
 		r.span.RecordError(err)
 		r.span.SetStatus(codes.Error, err.Error())
-		outcome = "error"
+		outcome = failedOutcome(err)
 	}
 	r.span.End()
 	r.metrics.RecordModelCall(outcome, time.Since(r.start))

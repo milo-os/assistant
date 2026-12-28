@@ -87,6 +87,13 @@ const summarizeSystemPrompt = "You compact conversation history for an AI assist
 // after the turns being compacted (rendered via history.Messages).
 const summarizeUserPrompt = "Summarize the conversation above into a compact digest."
 
+// summarizeShorterPrompt replaces summarizeUserPrompt after a digest that
+// reached the output limit.
+const summarizeShorterPrompt = "Summarize the conversation above into a digest of at most 150 words. " +
+	"Keep only decisions, open threads and the names a later turn needs."
+
+var errSummaryTooLong = errors.New("the digest reached the output limit")
+
 // summarizeMaxOutputTokens bounds the summarize model call's output. It is
 // sized comfortably above history.MaxSummaryTurnLen (in tokens, roughly
 // MaxSummaryTurnLen/4) so the model is never cut off before the digest is
@@ -248,6 +255,7 @@ type Deps struct {
 type Conversation struct {
 	deps   Deps
 	logger *slog.Logger
+	pauses compactionPauses
 }
 
 // New constructs a [Conversation].
@@ -350,9 +358,14 @@ type UsageSummary struct {
 // Result is the terminal outcome of a run, available from [Stream.Result]
 // after the stream reaches io.EOF.
 type Result struct {
-	State       State
-	Text        string
-	Error       string
+	State State
+	Text  string
+	Error string
+	// Notice is a note for the person about a completed turn whose reply was
+	// cut off. It is not part of Text and is never stored, so the model does
+	// not read it back as its own words. What is stored, when a tool call was
+	// dropped, is a record that it did not run (see [Stream.answer]).
+	Notice      string
 	Usage       UsageSummary
 	UsageEvents []usage.Event
 }
@@ -542,6 +555,20 @@ const (
 // went wrong.
 const errEmptyAnswer = "the assistant finished without an answer"
 
+// noticeContextFull and noticeOutputLimit are the notes a completed turn
+// carries when the model ran out of room after part of a reply (see
+// [Result.Notice]). errContextFull and errOutputLimit are the messages a turn
+// ends with when there was no reply at all. A provider can report a full
+// context window as its output limit, so the output limit messages fit both.
+// noticeNotRun replaces either note when a tool call was dropped.
+const (
+	noticeContextFull = "This reply was cut off because the conversation is too long for the model. Start a new chat to go on."
+	noticeOutputLimit = "This reply was cut off because it reached a length limit. Send \"continue\" to get the rest. If that does not help, start a new chat."
+	noticeNotRun      = "This reply was cut off before an action was complete, so that action did not run. Ask for it in smaller parts. If that does not help, start a new chat."
+	errContextFull    = "the conversation is too long for the model, so there was no room for an answer; start a new chat"
+	errOutputLimit    = "a length limit was reached before there was an answer; ask for a shorter answer, or for one part at a time, and if that does not help, start a new chat"
+)
+
 // failedStream returns a Stream that yields no events and finalizes as
 // [StateFailed] with msg, for a turn that cannot start at all. It still
 // records the turn metric and meters nothing, like any other failed turn.
@@ -619,9 +646,15 @@ func (c *Conversation) maybeCompact(ctx context.Context, params Params, window h
 	if history.EstimateTokens(turns) <= threshold {
 		return turns
 	}
+	if c.pauses.active(params) {
+		return turns
+	}
 	// Fail open: compactNow already logged and counted the failure, and
 	// returns turns unchanged, so the turn proceeds on plain Truncate.
-	compacted, _ := c.compactNow(ctx, params, window)
+	compacted, err := c.compactNow(ctx, params, window)
+	if err != nil && ctx.Err() == nil {
+		c.pauses.start(params)
+	}
 	return compacted
 }
 
@@ -679,7 +712,11 @@ func (c *Conversation) compactNow(ctx context.Context, params Params, window his
 	c.meterSummary(ctx, params, used)
 	if err != nil {
 		c.logModelFailure(params, err, false)
-		c.logger.Warn("agent.history.summarize_failed",
+		event := "agent.history.summarize_failed"
+		if errors.Is(err, errSummaryTooLong) {
+			event = "agent.history.summary_too_long"
+		}
+		c.logger.Warn(event,
 			"projectName", params.ProjectName, "contextId", params.ContextID, "error", err.Error())
 		c.deps.Metrics.RecordCompaction("failed_open")
 		return turns, fmt.Errorf("agent: compact: summarize: %w", err)
@@ -777,8 +814,20 @@ func (c *Conversation) Compact(ctx context.Context, params Params) error {
 // headers are the gateway attribution headers the turn's own model calls
 // carry. It also returns the tokens the call used, including when it fails
 // after the model has already done (and billed) the work.
+//
+// A digest that reaches the output limit is asked for once more, shorter.
+// When that one is cut off too, the error is [errSummaryTooLong].
 func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn, headers map[string]string) (history.Turn, agentcore.Usage, error) {
-	messages := append(history.Messages(turns), agentcore.UserMessage(summarizeUserPrompt))
+	summary, used, err := summarizeOnce(ctx, model, turns, headers, summarizeUserPrompt)
+	if !errors.Is(err, errSummaryTooLong) {
+		return summary, used, err
+	}
+	summary, again, err := summarizeOnce(ctx, model, turns, headers, summarizeShorterPrompt)
+	return summary, used.Add(again), err
+}
+
+func summarizeOnce(ctx context.Context, model agentcore.Model, turns []history.Turn, headers map[string]string, prompt string) (history.Turn, agentcore.Usage, error) {
+	messages := append(history.Messages(turns), agentcore.UserMessage(prompt))
 	stream, err := model.Stream(ctx, agentcore.Request{
 		System:          summarizeSystemPrompt,
 		Messages:        messages,
@@ -794,6 +843,7 @@ func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn,
 		text     strings.Builder
 		used     agentcore.Usage
 		finished bool
+		reason   agentcore.FinishReason
 	)
 	for {
 		part, err := stream.Recv()
@@ -809,6 +859,7 @@ func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn,
 		case agentcore.StreamPartStepFinish:
 			used = used.Add(part.Usage)
 			finished = true
+			reason = part.FinishReason
 		case agentcore.StreamPartError:
 			err := part.Err
 			if err == nil {
@@ -819,6 +870,12 @@ func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn,
 	}
 	if !finished {
 		return history.Turn{}, used, errors.New("agent: summarize: the model stream ended early")
+	}
+	if reason == agentcore.FinishLength {
+		return history.Turn{}, used, fmt.Errorf("agent: summarize: %w", errSummaryTooLong)
+	}
+	if reason != agentcore.FinishStop {
+		return history.Turn{}, used, fmt.Errorf("agent: summarize: the model stopped before the digest was done (%s)", reason)
 	}
 
 	digest := strings.TrimSpace(text.String())
@@ -938,6 +995,8 @@ type Stream struct {
 	total     agentcore.Usage
 	state     State
 	errMsg    string
+	finish    agentcore.FinishReason
+	notRun    []string
 	result    *Result
 	finalized bool
 }
@@ -1007,6 +1066,9 @@ func (s *Stream) Recv() (Event, error) {
 			// the matching tool call; the content itself stays internal.
 			// ask_choice showed no activity, so there is nothing to close.
 			if part.ToolResult != nil && part.ToolResult.Name != AskChoiceToolName {
+				if part.ToolResult.NotRun {
+					s.notRun = append(s.notRun, part.ToolResult.Name)
+				}
 				s.queuePlanEvents(*part.ToolResult)
 				return Event{
 					Kind:       EventToolResult,
@@ -1018,6 +1080,7 @@ func (s *Stream) Recv() (Event, error) {
 		case agentcore.StreamPartFinish:
 			s.total = part.TotalUsage
 			s.state = stateFromReason(part.FinishReason)
+			s.finish = part.FinishReason
 		case agentcore.StreamPartError:
 			// A failed or canceled run still carries the usage of the steps
 			// that completed before it broke, so those inferences are metered
@@ -1076,9 +1139,21 @@ func (s *Stream) finalize() {
 	// Settle that before anything reports the state, so the metric, the span,
 	// the stored turn and the result all say failed. Only the classification
 	// trims: the stored answer keeps the text as streamed.
+	notice, empty := cutOffMessages(s.finish)
+	if len(s.notRun) > 0 {
+		notice = noticeNotRun
+	}
 	if s.state == StateCompleted && strings.TrimSpace(s.answer()) == "" {
 		s.state = StateFailed
-		s.errMsg = errEmptyAnswer
+		s.errMsg = empty
+	}
+	if notice != "" {
+		s.conv.logger.Info("agent.turn.cut_off",
+			"reason", string(s.finish), "outcome", string(s.state), "toolCallsNotRun", len(s.notRun), "taskId", s.params.TaskID,
+			"projectName", s.params.ProjectName, "contextId", s.params.ContextID)
+	}
+	if s.state != StateCompleted {
+		notice = ""
 	}
 
 	// Release the per-turn deadline timer now that the run is done. Metering
@@ -1109,6 +1184,7 @@ func (s *Stream) finalize() {
 		State:       s.state,
 		Text:        s.text.String(),
 		Error:       s.errMsg,
+		Notice:      notice,
 		UsageEvents: events,
 		Usage: UsageSummary{
 			InputTokens:              s.total.Input,
@@ -1123,7 +1199,8 @@ func (s *Stream) finalize() {
 }
 
 // answer is what the turn showed the user as its reply: the streamed text,
-// then any plans and the question it ended on, in the form they are stored.
+// then any plans, the question it ended on, and a record of the tool calls
+// that were cut off, in the form they are stored.
 func (s *Stream) answer() string {
 	answer := s.text.String()
 	for _, p := range s.plans {
@@ -1132,7 +1209,14 @@ func (s *Stream) answer() string {
 	if s.choices != nil {
 		answer = strings.TrimSpace(answer + "\n\n" + choicesText(*s.choices))
 	}
+	if len(s.notRun) > 0 {
+		answer = strings.TrimSpace(answer + "\n\n" + notRunText(s.notRun))
+	}
 	return answer
+}
+
+func notRunText(tools []string) string {
+	return "[Record of this turn: the reply was cut off here, and these tool calls did not run: " + strings.Join(tools, ", ") + ".]"
 }
 
 // turnStatus maps a settled turn state to the status it is stored with. A
@@ -1216,4 +1300,15 @@ func stateFromReason(reason agentcore.FinishReason) State {
 		return StateCanceled
 	}
 	return StateCompleted
+}
+
+func cutOffMessages(reason agentcore.FinishReason) (notice, empty string) {
+	switch reason {
+	case agentcore.FinishContextLength:
+		return noticeContextFull, errContextFull
+	case agentcore.FinishLength:
+		return noticeOutputLimit, errOutputLimit
+	default:
+		return "", errEmptyAnswer
+	}
 }

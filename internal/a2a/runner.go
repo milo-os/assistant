@@ -53,6 +53,9 @@ type RunResult struct {
 	Text string
 	// Error is a human-readable failure message when State is [RunFailed].
 	Error string
+	// Notice is a note for the person about a completed reply that was cut
+	// off, kept out of Text (see [NoticeText]).
+	Notice string
 }
 
 // ToolActivity is one tool invocation as the client should see it: enough to

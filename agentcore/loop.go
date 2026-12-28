@@ -162,10 +162,13 @@ func (r *run) drive() {
 			return
 		}
 		// Rule 1 (explicit truncation case): tool calls are pending but the
-		// step ran out of output budget, so they may be incomplete. Finish
-		// rather than execute them.
-		if reason == FinishLength {
-			r.emit(StreamPart{Kind: StreamPartFinish, FinishReason: FinishLength, TotalUsage: r.total})
+		// step ran out of output budget or context window, so they may be
+		// incomplete. Finish rather than execute them.
+		if reason == FinishLength || reason == FinishContextLength || reason == FinishUnknown {
+			if !r.skipTools(toolCalls) {
+				return
+			}
+			r.emit(StreamPart{Kind: StreamPartFinish, FinishReason: reason, TotalUsage: r.total})
 			return
 		}
 
@@ -326,6 +329,22 @@ func (r *run) executeTools(toolCalls []ToolCall) ([]ContentPart, bool) {
 		}
 	}
 	return results, true
+}
+
+func (r *run) skipTools(toolCalls []ToolCall) bool {
+	for _, call := range toolCalls {
+		res := ToolResult{
+			ToolCallID: call.ID,
+			Name:       call.Name,
+			Content:    "the reply was cut off before this call was complete, so it did not run",
+			IsError:    true,
+			NotRun:     true,
+		}
+		if !r.emit(StreamPart{Kind: StreamPartToolResult, ToolResult: &res}) {
+			return false
+		}
+	}
+	return true
 }
 
 // endsTurn reports whether [LoopOptions].EndsTurn accepts any of a step's

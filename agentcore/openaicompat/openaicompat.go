@@ -179,10 +179,16 @@ func (m *Model) Stream(ctx context.Context, req agentcore.Request) (agentcore.St
 	return agentcore.StreamFunc(func(send agentcore.SendFunc) {
 		acc := openai.ChatCompletionAccumulator{}
 		sawChunk := false
+		finish := ""
 		for stream.Next() {
 			sawChunk = true
 			chunk := stream.Current()
 			acc.AddChunk(chunk)
+			for _, choice := range chunk.Choices {
+				if choice.Index == 0 && choice.FinishReason != "" {
+					finish = choice.FinishReason
+				}
+			}
 			if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
 				if !send(agentcore.StreamPart{Kind: agentcore.StreamPartTextDelta, Text: chunk.Choices[0].Delta.Content}) {
 					return
@@ -206,7 +212,6 @@ func (m *Model) Stream(ctx context.Context, req agentcore.Request) (agentcore.St
 			return
 		}
 
-		reason := agentcore.FinishStop
 		if len(acc.Choices) > 0 {
 			for _, tc := range acc.Choices[0].Message.ToolCalls {
 				// The accumulator fills the union's fields directly (no raw
@@ -218,13 +223,12 @@ func (m *Model) Stream(ctx context.Context, req agentcore.Request) (agentcore.St
 					return
 				}
 			}
-			reason = mapFinishReason(acc.Choices[0].FinishReason)
 		}
 
 		send(agentcore.StreamPart{
 			Kind:         agentcore.StreamPartStepFinish,
 			Usage:        mapUsage(acc.Usage),
-			FinishReason: reason,
+			FinishReason: mapFinishReason(finish),
 		})
 	}, func() { _ = stream.Close() }), nil
 }
@@ -325,14 +329,20 @@ func mapUsage(u openai.CompletionUsage) agentcore.Usage {
 }
 
 // mapFinishReason maps a Chat Completions finish_reason to a unified reason.
+// Envoy AI Gateway sends "context_window_exceeded" for a full context window.
+// Another provider can report that as "length", so "length" may mean either.
 func mapFinishReason(reason string) agentcore.FinishReason {
 	switch reason {
 	case "tool_calls", "function_call":
 		return agentcore.FinishToolCalls
 	case "length":
 		return agentcore.FinishLength
-	default:
+	case "context_window_exceeded", "model_context_window_exceeded":
+		return agentcore.FinishContextLength
+	case "stop":
 		return agentcore.FinishStop
+	default:
+		return agentcore.FinishUnknown
 	}
 }
 

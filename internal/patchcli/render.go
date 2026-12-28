@@ -38,6 +38,7 @@ func renderChat(events iter.Seq2[a2a.Event, error], jsonOut bool, io Io) (int, e
 	wroteAnswer := false
 	answerEndsWithNewline := false
 
+	notice := ""
 	for ev, err := range events {
 		if err != nil {
 			return 1, err
@@ -75,7 +76,11 @@ func renderChat(events iter.Seq2[a2a.Event, error], jsonOut bool, io Io) (int, e
 				io.Err("  " + textOf(e.Status.Message.Parts) + "\n")
 			}
 		case *a2a.TaskArtifactUpdateEvent:
-			if text := textOf(e.Artifact.Parts); text != "" && !jsonOut {
+			text, note := splitNotice(e.Artifact.Parts)
+			if note != "" {
+				notice = note
+			}
+			if text != "" && !jsonOut {
 				io.Out(text)
 				wroteAnswer = true
 				answerEndsWithNewline = strings.HasSuffix(text, "\n")
@@ -95,6 +100,9 @@ func renderChat(events iter.Seq2[a2a.Event, error], jsonOut bool, io Io) (int, e
 	// Tidy trailing newline so the shell prompt starts on its own line.
 	if !jsonOut && wroteAnswer && !answerEndsWithNewline {
 		io.Out("\n")
+	}
+	if !jsonOut && notice != "" {
+		io.Err("⚠ " + notice + "\n")
 	}
 
 	if finalState == a2a.TaskStateCompleted {
@@ -311,6 +319,20 @@ func friendlyState(s a2a.TaskState) string {
 	default:
 		return "unknown"
 	}
+}
+
+// splitNotice separates an answer's text from the note the service adds when
+// the reply was cut off (internal/a2a marks that part with "notice" metadata).
+func splitNotice(parts a2a.ContentParts) (text, notice string) {
+	var answer a2a.ContentParts
+	for _, p := range parts {
+		if note, ok := p.Metadata["notice"].(string); ok && note != "" {
+			notice = note
+			continue
+		}
+		answer = append(answer, p)
+	}
+	return textOf(answer), notice
 }
 
 // textOf concatenates the text of all text parts, ignoring non-text parts.

@@ -124,7 +124,7 @@ Five alert names, seven rules total (two are severity-tiered pairs):
 | `AssistantNotReady` | `assistant_readiness_failures_total` increasing for 5m | critical | readiness probe sustained failing |
 | `AssistantTurnFailureRateHigh` | `state="failed"` turn rate > 10% for 10m | warning | can fire even when HTTP looks healthy |
 | `AssistantCompactionFailingOpen` | `failed_open` compaction rate > 0 for 30m | info | silent-degradation signal, deliberately non-paging |
-| `AssistantModelCallErrorRateHigh` | model-call error rate > 10% for 5m | warning | second rule at >40% for 5m | critical — usually points at the model provider, not this service |
+| `AssistantModelCallErrorRateHigh` | model-call error rate > 10% for 5m, with at least 10 calls in 5m | warning | second rule at >40% for 5m | critical — usually points at the model provider, not this service |
 
 Every rule carries `for:`, a `severity` label, and `summary`/`description`
 annotations that name the underlying metric and threshold, so an on-call

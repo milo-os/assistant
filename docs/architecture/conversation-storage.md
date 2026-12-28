@@ -42,6 +42,11 @@ reset context before changing subject.
 Compaction fails open. If a summary cannot be produced, the turn proceeds with
 the untruncated history — the behavior that existed before compaction — so a
 summarization problem degrades context quality rather than breaking the chat.
+After a failure, that conversation waits five minutes before Patch tries again
+on its own, so a failing summary does not slow every turn. `/compact` still
+tries at once. A summary that reaches the output limit is asked for once more,
+shorter, and logged as `agent.history.summary_too_long` if that one is cut off
+too. Each replica keeps its own wait, in memory.
 
 ## Reading conversations back
 

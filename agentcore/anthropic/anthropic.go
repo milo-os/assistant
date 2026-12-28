@@ -279,16 +279,21 @@ func headerOf(res *http.Response) http.Header {
 }
 
 // mapStopReason maps an Anthropic stop reason to a unified finish reason. A
-// tool_use stop becomes tool-calls; a max_tokens stop becomes length;
-// everything else (end_turn, stop_sequence, …) becomes stop.
+// tool_use stop becomes tool-calls; a max_tokens stop becomes length; a
+// model_context_window_exceeded stop becomes context-length; end_turn and
+// stop_sequence become stop; everything else, or none, becomes unknown.
 func mapStopReason(reason anthropic.StopReason) agentcore.FinishReason {
 	switch reason {
 	case anthropic.StopReasonToolUse:
 		return agentcore.FinishToolCalls
 	case anthropic.StopReasonMaxTokens:
 		return agentcore.FinishLength
-	default:
+	case anthropic.StopReasonModelContextWindowExceeded:
+		return agentcore.FinishContextLength
+	case anthropic.StopReasonEndTurn, anthropic.StopReasonStopSequence:
 		return agentcore.FinishStop
+	default:
+		return agentcore.FinishUnknown
 	}
 }
 
