@@ -144,9 +144,9 @@ func TestAPlanHoldingASecretMintsNoToken(t *testing.T) {
 	assertPointsToSecretsPage(t, out.Results[1].Errors[0].Message)
 }
 
-// The Secrets page only holds the default namespace, so it is no help for a
-// Secret anywhere else.
-func TestASecretInAnotherNamespaceIsNotSentToTheSecretsPage(t *testing.T) {
+// The Secrets page and datumctl cover the default namespace only, so neither
+// is offered for a Secret anywhere else.
+func TestASecretInAnotherNamespaceIsNotSentWhereItCannotBeChanged(t *testing.T) {
 	p := secretPlatform(t)
 	manifest := strings.Replace(secretManifest("Secret"), "  name: db\n", "  name: db\n  namespace: team-a\n", 1)
 	out := planOf(t, p.writeTools(t, "demo", "tok"), manifest)
@@ -156,9 +156,9 @@ func TestASecretInAnotherNamespaceIsNotSentToTheSecretsPage(t *testing.T) {
 	}
 	message := out.Results[0].Errors[0].Message
 	if strings.Contains(message, "/project/demo/secrets") {
-		t.Errorf("message = %q, want no page that cannot show this Secret", message)
+		t.Errorf("message = %q, want no page that cannot hold this Secret", message)
 	}
-	for _, want := range []string{"team-a", "datumctl"} {
+	for _, want := range []string{`"team-a"`, `only the "default" namespace`} {
 		if !strings.Contains(message, want) {
 			t.Errorf("message = %q, want it to name %q", message, want)
 		}
