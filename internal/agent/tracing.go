@@ -23,7 +23,7 @@ import (
 // network call.
 //
 // Every span this file creates carries only infrastructure attributes (tool
-// name, model id, outcome, error presence/message). It deliberately NEVER
+// name, model id, outcome, error presence). It deliberately NEVER
 // attaches user message text, tool-call arguments, or tool/model output —
 // spans are infrastructure telemetry, not a place for user or provider
 // content to leak into an observability backend (the same posture the
@@ -61,8 +61,7 @@ func (m *tracingModel) Stream(ctx context.Context, req agentcore.Request) (agent
 	start := time.Now()
 	reader, err := m.inner.Stream(ctx, req)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		markFailed(span)
 		span.End()
 		m.metrics.RecordModelCall("error", time.Since(start))
 		return nil, err
@@ -105,8 +104,7 @@ func (r *tracingStreamReader) endSpan(err error) {
 	r.ended = true
 	outcome := "success"
 	if err != nil && err != io.EOF {
-		r.span.RecordError(err)
-		r.span.SetStatus(codes.Error, err.Error())
+		markFailed(r.span)
 		outcome = "error"
 	}
 	r.span.End()
@@ -157,8 +155,7 @@ func (t *tracingTool) Execute(ctx context.Context, input json.RawMessage) (strin
 	result, err := t.inner.Execute(ctx, input)
 	outcome := "success"
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		markFailed(span)
 		outcome = "error"
 	}
 	t.metrics.RecordToolCall(t.name, outcome)
@@ -173,8 +170,14 @@ func (t *tracingTool) Execute(ctx context.Context, input json.RawMessage) (strin
 func endTurnSpan(span trace.Span, state State, errMsg string) {
 	span.SetAttributes(attribute.String("conversation.outcome", string(state)))
 	if errMsg != "" {
-		span.SetAttributes(attribute.Bool("error", true))
-		span.SetStatus(codes.Error, "")
+		markFailed(span)
 	}
 	span.End()
+}
+
+// markFailed records that a span failed and never why: a tool's or a model's
+// error can repeat what it was given, a credential included.
+func markFailed(span trace.Span) {
+	span.SetAttributes(attribute.Bool("error", true))
+	span.SetStatus(codes.Error, "")
 }

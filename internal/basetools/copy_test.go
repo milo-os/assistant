@@ -137,6 +137,19 @@ func TestThePromptSectionRequiresAnExplicitYes(t *testing.T) {
 	}
 }
 
+// An answer is stored with the conversation, so a Secret's value must be kept
+// out of it, and the person needs to hear where Secrets are handled instead.
+func TestThePromptSectionKeepsSecretValuesOutOfTheConversation(t *testing.T) {
+	for _, withWritePath := range []bool{false, true} {
+		section := basetools.PromptSection(withWritePath)
+		for _, phrase := range []string{"Never write a Secret's value in a reply", "never ask for one", "Secrets page"} {
+			if !strings.Contains(section, phrase) {
+				t.Errorf("PromptSection(%v) does not say %q", withWritePath, phrase)
+			}
+		}
+	}
+}
+
 // prose returns every multi-word string literal this package can put in front
 // of a person.
 func prose(t *testing.T) []string {
