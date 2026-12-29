@@ -146,7 +146,8 @@ func resourcesGet(opts Options) *tool {
 		"Read one of this project's resources whole: the manifest as it would be written, with "+
 			"everything the platform fills in removed, plus what the platform is currently reporting "+
 			"about it. The manifest that comes back is the one to edit and hand to resources_plan when "+
-			"the person wants it changed. Reads as the person you are talking to, in their project "+
+			"the person wants it changed. A Secret comes back with its keys but not its values, and "+
+			"cannot be changed that way. Reads as the person you are talking to, in their project "+
 			"only. Read-only.",
 		object(properties, "version", "kind", "name"),
 		func(ctx context.Context, input json.RawMessage) (string, error) {
@@ -185,7 +186,11 @@ func resourcesGet(opts Options) *tool {
 			}
 
 			conditions := conditionsOf(obj)
-			manifest, err := toYAML(normalize(obj, namespace))
+			desired := normalize(obj, namespace)
+			if isSecret(resource) {
+				desired = hideSecretValues(desired)
+			}
+			manifest, err := toYAML(desired)
 			if err != nil {
 				return "", err
 			}

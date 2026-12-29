@@ -2,14 +2,18 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"testing"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	"github.com/milo-os/assistant/agentcore"
 	"github.com/milo-os/assistant/agentcore/mockmodel"
 	"github.com/milo-os/assistant/internal/capability"
 )
@@ -212,6 +216,94 @@ func TestSpansCarryNoUserContent(t *testing.T) {
 		}
 	}
 }
+
+// TestFailedToolSpanCarriesNoErrorText holds a failed call to the same rule: a
+// tool's error can repeat what it was given or what the platform holds.
+func TestFailedToolSpanCarriesNoErrorText(t *testing.T) {
+	baseline := len(globalRecorder.Ended())
+	const value = "hunter2-marker"
+	tools := tracedTools(agentcore.ToolSet{"failing": failingTool{text: "rejected: " + value}}, nil, nil)
+
+	if _, err := tools["failing"].Execute(context.Background(), nil); err == nil || !strings.Contains(err.Error(), value) {
+		t.Fatalf("err = %v, want the tool's own error for the model", err)
+	}
+
+	span := findSpan(spansSince(baseline), "tool.execute")
+	assertErrorSpanWithout(t, span, value)
+}
+
+// TestFailedModelSpanCarriesNoErrorText covers both ways a model call fails:
+// before the stream opens, and part-way through it.
+func TestFailedModelSpanCarriesNoErrorText(t *testing.T) {
+	const value = "hunter2-marker"
+	for name, model := range map[string]failingModel{
+		"open":   {openErr: errors.New("rejected: " + value)},
+		"stream": {recvErr: errors.New("rejected: " + value)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			baseline := len(globalRecorder.Ended())
+			reader, err := tracedModel(model, nil).Stream(context.Background(), agentcore.Request{})
+			if err == nil {
+				_, err = reader.Recv()
+			}
+			if err == nil {
+				t.Fatal("want the model's error returned")
+			}
+			assertErrorSpanWithout(t, findSpan(spansSince(baseline), "model.stream"), value)
+		})
+	}
+}
+
+func assertErrorSpanWithout(t *testing.T, span sdktrace.ReadOnlySpan, value string) {
+	t.Helper()
+	if span == nil {
+		t.Fatal("no span was recorded")
+	}
+	if span.Status().Code != codes.Error {
+		t.Errorf("status = %v, want the failure still marked", span.Status().Code)
+	}
+	if strings.Contains(span.Status().Description, value) {
+		t.Errorf("span status carries error text: %q", span.Status().Description)
+	}
+	for _, attr := range span.Attributes() {
+		if strings.Contains(attr.Value.Emit(), value) {
+			t.Errorf("span attribute %s carries error text", attr.Key)
+		}
+	}
+	for _, ev := range span.Events() {
+		for _, attr := range ev.Attributes {
+			if strings.Contains(attr.Value.Emit(), value) {
+				t.Errorf("span event %s carries error text in %s", ev.Name, attr.Key)
+			}
+		}
+	}
+}
+
+type failingTool struct{ text string }
+
+func (failingTool) Definition() agentcore.ToolDefinition {
+	return agentcore.ToolDefinition{Name: "failing"}
+}
+
+func (f failingTool) Execute(context.Context, json.RawMessage) (string, error) {
+	return "", errors.New(f.text)
+}
+
+type failingModel struct{ openErr, recvErr error }
+
+func (failingModel) ModelID() string { return "failing" }
+
+func (m failingModel) Stream(context.Context, agentcore.Request) (agentcore.StreamReader, error) {
+	if m.openErr != nil {
+		return nil, m.openErr
+	}
+	return failingReader{m.recvErr}, nil
+}
+
+type failingReader struct{ err error }
+
+func (r failingReader) Recv() (agentcore.StreamPart, error) { return agentcore.StreamPart{}, r.err }
+func (failingReader) Close() error                          { return nil }
 
 func checkAttrs(t *testing.T, spanName, field string, forbidden []string, value string) {
 	t.Helper()

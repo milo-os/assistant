@@ -174,7 +174,8 @@ func resourcesValidate(opts Options) *tool {
 			"anything. Returns each rejection with the field path it names, whether a resource of that "+
 			"name is already there, and — when it is — what applying would change about it. Every "+
 			"rejection reported here is one that would otherwise arrive after the person was told "+
-			"their resource was written correctly. Quote the field path and say in plain words what it "+
+			"their resource was written correctly. A Secret is always refused: it is added or changed on "+
+			"the project's Secrets page. Quote the field path and say in plain words what it "+
 			"means, fix the manifest, and validate again. Never plan or apply a manifest that failed. "+
 			"Writes nothing.",
 		object(manifestsProperty(
@@ -363,6 +364,9 @@ func resourcesApply(opts Options) *tool {
 			// An unreadable manifest has no canonical form, so there is
 			// nothing to check the token against.
 			for _, item := range items {
+				if isSecret(item.resource) {
+					return "", fmt.Errorf("nothing was changed: %s", item.errors[0].Message)
+				}
 				if len(item.errors) > 0 {
 					return "", fmt.Errorf(
 						"nothing was changed: manifest %d could not be read. %s. Plan again and hand "+
@@ -624,6 +628,10 @@ func prepare(ctx context.Context, opts Options, manifests []string) ([]*manifest
 			return nil, err
 		}
 		item.resource = resource
+		if isSecret(resource) {
+			item.errors = []projectapi.FieldError{{Field: "kind", Message: secretRefusal(opts.Project.Name())}}
+			continue
+		}
 
 		// The project decides placement, never the manifest: one naming
 		// another namespace would write where this conversation cannot reach.
