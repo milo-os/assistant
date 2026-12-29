@@ -94,8 +94,8 @@ provider to shadow: every provider tool name carries a `<server>__` prefix.
 
 | Tool | What it answers |
 |---|---|
-| `resources_list(group, version, kind, namespace?)` | Every resource of one kind in the project, with what the platform is reporting about each. Kinds held in a namespace default to `default`. |
-| `resources_get(group, version, kind, name, namespace?)` | One resource as an editable manifest, with the platform's own bookkeeping removed, plus its conditions alongside. A Secret comes back with its keys and without its values; the change tools refuse Secrets and point to the project's Secrets page. |
+| `resources_list(group, version, kind, namespace?)` | Every resource of one kind in the project, with what the platform is reporting about each. Kinds held in a namespace default to `default`. A Secret's label values are hidden. |
+| `resources_get(group, version, kind, name, namespace?)` | One resource as an editable manifest, with the platform's own bookkeeping removed, plus its conditions alongside. A Secret comes back with its keys and without its values, and its annotation and label values are hidden too; the change tools refuse Secrets and point to the project's Secrets page. |
 | `schema_get(group, version, kind, path?)` | What a kind's fields are and which are required, from the project's own published description. `path` narrows a large kind to one part. |
 | `locations_list(service)` | Where a named service is offered to this project, joined from `ServiceAvailability` (`services.miloapis.com/v1alpha1`) to the `Location` (`locations.miloapis.com/v1alpha1`) it names, with topology and readiness. |
 | `quota_get(service?)` | Limit, used and available per resource type, from `AllowanceBucket` (`quota.miloapis.com/v1alpha1`, namespace `milo-system`, label `quota.miloapis.com/consumer-kind=Project`), converted into the unit `ResourceRegistration` publishes. |

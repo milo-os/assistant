@@ -109,6 +109,31 @@ func TestResourcesGetHidesASecretsAnnotationValues(t *testing.T) {
 	}
 }
 
+// A label is free text too, so a Secret's are hidden wherever they are shown.
+func TestASecretsLabelValuesAreHiddenInGetAndList(t *testing.T) {
+	labelled := strings.Replace(storedSecret(), `"name":"db"`,
+		`"name":"db","labels":{"team":"`+storedPassword+`"}`, 1)
+	p := newPlatform(t).
+		route("/api/v1", ok(secretDiscovery)).
+		route("/secrets/"+secretName, ok(labelled)).
+		route("/secrets", ok(`{"items":[`+labelled+`]}`))
+
+	for tool, input := range map[string]string{
+		basetools.ResourcesGetToolName:  `{"version":"v1","kind":"Secret","name":"db"}`,
+		basetools.ResourcesListToolName: `{"version":"v1","kind":"secrets"}`,
+	} {
+		t.Run(tool, func(t *testing.T) {
+			out := call(t, p.tools(t, "demo", "tok"), tool, input)
+			assertNoValues(t, out, storedPassword, storedCert)
+			for _, want := range []string{secretName, "team", "(hidden)"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("%q is missing:\n%s", want, out)
+				}
+			}
+		})
+	}
+}
+
 // A Secret is added and changed on its own page, so its value never has to
 // pass through a conversation.
 func TestSecretsCannotBeWrittenAndThePersonIsToldWhereTo(t *testing.T) {

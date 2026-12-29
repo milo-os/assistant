@@ -112,6 +112,9 @@ func resourcesList(opts Options) *tool {
 				objects = objects[:maxListed]
 			}
 			for _, obj := range objects {
+				if isSecret(resource) {
+					obj = hideSecretValues(obj)
+				}
 				out.Resources = append(out.Resources, summarize(obj))
 			}
 			sort.Slice(out.Resources, func(i, j int) bool {

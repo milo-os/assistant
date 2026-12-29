@@ -35,10 +35,11 @@ func secretRefusal(project, namespace string) string {
 
 // hideSecretValues returns obj with every value replaced by [hiddenValue].
 // Annotations are hidden too: a client can keep a copy of the whole object in
-// one, and that copy can hold a value the Secret no longer does.
+// one, and that copy can hold a value the Secret no longer does. Labels are
+// free text as well, so they are treated the same.
 func hideSecretValues(obj projectapi.Object) projectapi.Object {
 	out := deepCopy(obj)
-	for _, path := range [][]string{{"data"}, {"stringData"}, {"metadata", "annotations"}} {
+	for _, path := range [][]string{{"data"}, {"stringData"}, {"metadata", "annotations"}, {"metadata", "labels"}} {
 		values, _ := projectapi.NestedMap(out, path...)
 		for key := range values {
 			values[key] = hiddenValue
