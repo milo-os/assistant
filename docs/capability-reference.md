@@ -58,6 +58,22 @@ invalid documents with clear errors):
 }
 ```
 
+### What a provider tool must hide
+
+Patch passes a provider tool's output to the model as it is, error messages
+included. An answer that repeats it is stored with the conversation, which
+people without access to the underlying resource may be able to read. The base
+tools hide a Secret's values, but nothing does that for a provider tool, so the
+provider has to:
+
+- Return a Secret's keys and never its values, encoded or not. The same goes
+  for passwords, tokens and private keys held anywhere else.
+- Treat annotations and labels on a Secret as values. An annotation can hold a
+  copy of the whole object, including a value it no longer has.
+- Keep those values out of error messages.
+- Never take one as an argument. Send the person to the page where they can
+  enter it themselves.
+
 ### Skills (provider procedures, loaded on demand)
 
 A **skill** is a provider-published, reviewed *procedure* — the middle
