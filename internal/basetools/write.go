@@ -628,10 +628,6 @@ func prepare(ctx context.Context, opts Options, manifests []string) ([]*manifest
 			return nil, err
 		}
 		item.resource = resource
-		if isSecret(resource) {
-			item.errors = []projectapi.FieldError{{Field: "kind", Message: secretRefusal(opts.Project.Name())}}
-			continue
-		}
 
 		// The project decides placement, never the manifest: one naming
 		// another namespace would write where this conversation cannot reach.
@@ -640,6 +636,12 @@ func prepare(ctx context.Context, opts Options, manifests []string) ([]*manifest
 			if named, ok := projectapi.NestedString(obj, "metadata", "namespace"); ok && named != "" {
 				item.namespace = named
 			}
+		}
+		if isSecret(resource) {
+			item.errors = []projectapi.FieldError{{
+				Field: "kind", Message: secretRefusal(opts.Project.Name(), item.namespace),
+			}}
+			continue
 		}
 		item.desired = normalize(obj, item.namespace)
 

@@ -84,24 +84,26 @@ func TestResourcesGetLeavesOtherKindsAlone(t *testing.T) {
 	}
 }
 
-// Some clients keep a copy of the whole object in an annotation of their own.
-func TestResourcesGetHidesAnAnnotationCopyingASecretValue(t *testing.T) {
+// Some clients keep a copy of the whole object in an annotation of their own,
+// and that copy goes stale: it can hold a value the Secret no longer does, so
+// comparing it with the current ones is not enough.
+func TestResourcesGetHidesASecretsAnnotationValues(t *testing.T) {
+	const previous = "previous-hunter1"
 	for name, copied := range map[string]string{
-		"encoded": `{"data":{"password":"` + b64(storedPassword) + `"}}`,
-		"decoded": "password is " + storedPassword,
+		"current value":  `{"data":{"password":"` + b64(storedPassword) + `"}}`,
+		"previous value": `{"data":{"password":"` + b64(previous) + `"}}`,
+		"typed value":    `{"stringData":{"password":"` + previous + `"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := newPlatform(t).
 				route("/api/v1", ok(secretDiscovery)).
 				route("/secrets/"+secretName, ok(strings.Replace(storedSecret(), `"name":"db"`,
-					`"name":"db","annotations":{"example.com/original":`+quote(copied)+`,"team":"platform"}`, 1)))
+					`"name":"db","annotations":{"kapp.k14s.io/original":`+quote(copied)+`}`, 1)))
 			out := call(t, p.tools(t, "demo", "tok"), basetools.ResourcesGetToolName,
 				`{"version":"v1","kind":"Secret","name":"db"}`)
-			assertNoValues(t, out, storedPassword)
-			for _, kept := range []string{"example.com/original:", "team: platform"} {
-				if !strings.Contains(out, kept) {
-					t.Errorf("%q is missing:\n%s", kept, out)
-				}
+			assertNoValues(t, out, storedPassword, previous)
+			if !strings.Contains(out, "kapp.k14s.io/original:") {
+				t.Errorf("the annotation's key is missing:\n%s", out)
 			}
 		})
 	}
@@ -140,6 +142,28 @@ func TestAPlanHoldingASecretMintsNoToken(t *testing.T) {
 		t.Fatalf("results = %+v, want only the Secret refused", out.Results)
 	}
 	assertPointsToSecretsPage(t, out.Results[1].Errors[0].Message)
+}
+
+// The Secrets page only holds the default namespace, so it is no help for a
+// Secret anywhere else.
+func TestASecretInAnotherNamespaceIsNotSentToTheSecretsPage(t *testing.T) {
+	p := secretPlatform(t)
+	manifest := strings.Replace(secretManifest("Secret"), "  name: db\n", "  name: db\n  namespace: team-a\n", 1)
+	out := planOf(t, p.writeTools(t, "demo", "tok"), manifest)
+
+	if out.Valid || out.PlanToken != "" || len(out.Results[0].Errors) != 1 {
+		t.Fatalf("out = %+v, want one refusal and no token", out)
+	}
+	message := out.Results[0].Errors[0].Message
+	if strings.Contains(message, "/project/demo/secrets") {
+		t.Errorf("message = %q, want no page that cannot show this Secret", message)
+	}
+	for _, want := range []string{"team-a", "datumctl"} {
+		if !strings.Contains(message, want) {
+			t.Errorf("message = %q, want it to name %q", message, want)
+		}
+	}
+	assertSecretNeverTouched(t, p)
 }
 
 func TestApplyRefusesASecret(t *testing.T) {
