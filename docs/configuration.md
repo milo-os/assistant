@@ -230,6 +230,9 @@ webhook) asking whether the subject may `create`
 triple with `AUTHZ_SAR_GROUP` / `AUTHZ_SAR_RESOURCE` / `AUTHZ_SAR_VERB`;
 credentials come from `AUTHZ_SAR_TOKEN_PATH` / `AUTHZ_SAR_CA_CERT_PATH`.
 
+Reading a portal turn back asks a second question: whether the subject may
+`get` `conversations/messages`. The overrides don't change that one.
+
 Fail-closed on **every** failure mode — empty subject, transport error, timeout,
 non-2xx, missing or negative status — so the control plane is authoritative and
 the service never permits on doubt.

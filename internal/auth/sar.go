@@ -28,6 +28,14 @@ const (
 	DefaultSARResource = "conversations"
 	DefaultSARVerb     = "create"
 
+	// The question [Authorizer.AuthorizeConversationRead] asks: the permission
+	// the aggregated apiserver's messages endpoint is gated on. It is not
+	// overridable, so retuning the check above never loosens this one.
+	readSARGroup       = "assistant.miloapis.com"
+	readSARResource    = "conversations"
+	readSARSubresource = "messages"
+	readSARVerb        = "get"
+
 	// DefaultSARTimeout bounds a single SAR round-trip. A hung control plane
 	// must fail closed (deny), never stall a request indefinitely.
 	DefaultSARTimeout = 5 * time.Second
@@ -131,11 +139,12 @@ type SubjectAccessReviewSpec struct {
 // ResourceAttributes scopes the access check to a specific verb/group/resource
 // in a namespace (the project's scope).
 type ResourceAttributes struct {
-	Namespace string `json:"namespace,omitempty"`
-	Verb      string `json:"verb,omitempty"`
-	Group     string `json:"group,omitempty"`
-	Resource  string `json:"resource,omitempty"`
-	Name      string `json:"name,omitempty"`
+	Namespace   string `json:"namespace,omitempty"`
+	Verb        string `json:"verb,omitempty"`
+	Group       string `json:"group,omitempty"`
+	Resource    string `json:"resource,omitempty"`
+	Subresource string `json:"subresource,omitempty"`
+	Name        string `json:"name,omitempty"`
 }
 
 // SubjectAccessReviewStatus is the decision the apiserver (via Milo's
@@ -271,13 +280,34 @@ func NewSubjectAccessReviewAuthorizer(cfg SARConfig) (Authorizer, error) {
 // timeout, missing/negative status), so the control plane is authoritative and
 // the assistant never permits on doubt.
 func (a *sarAuthorizer) AuthorizeProject(ctx context.Context, principal Principal, projectName string) error {
+	return a.authorize(ctx, principal, ResourceAttributes{
+		Namespace: projectName, Verb: a.verb, Group: a.group, Resource: a.resource,
+	})
+}
+
+// AuthorizeConversationRead is [sarAuthorizer.AuthorizeProject] for reading
+// messages, and fails closed the same way.
+func (a *sarAuthorizer) AuthorizeConversationRead(ctx context.Context, principal Principal, projectName string) error {
+	return a.authorize(ctx, principal, ResourceAttributes{
+		Namespace: projectName, Verb: readSARVerb, Group: readSARGroup,
+		Resource: readSARResource, Subresource: readSARSubresource,
+	})
+}
+
+// authorize asks one question about principal. attrs.Namespace is the project.
+func (a *sarAuthorizer) authorize(ctx context.Context, principal Principal, attrs ResourceAttributes) error {
+	projectName := attrs.Namespace
 	if principal.Subject == "" {
 		return Unauthorized("SubjectAccessReview requires a subject; token carried none")
 	}
 
 	// UID participates in the key: two principals must never share a cached
-	// decision just because they present the same username.
-	key := principal.Subject + "\x00" + principal.UID + "\x00" + projectName
+	// decision just because they present the same username. So does the whole
+	// question: an allowed create must never answer for a read.
+	key := strings.Join([]string{
+		principal.Subject, principal.UID, projectName,
+		attrs.Group, attrs.Resource, attrs.Subresource, attrs.Verb,
+	}, "\x00")
 	if a.cache.allowed(key, a.now()) {
 		return nil
 	}
@@ -286,16 +316,11 @@ func (a *sarAuthorizer) AuthorizeProject(ctx context.Context, principal Principa
 		APIVersion: "authorization.k8s.io/v1",
 		Kind:       "SubjectAccessReview",
 		Spec: SubjectAccessReviewSpec{
-			User:   principal.Subject,
-			UID:    principal.UID,
-			Groups: principal.Groups,
-			Extra:  parentExtra(principal.Extra, projectName),
-			ResourceAttributes: &ResourceAttributes{
-				Namespace: projectName,
-				Verb:      a.verb,
-				Group:     a.group,
-				Resource:  a.resource,
-			},
+			User:               principal.Subject,
+			UID:                principal.UID,
+			Groups:             principal.Groups,
+			Extra:              parentExtra(principal.Extra, projectName),
+			ResourceAttributes: &attrs,
 		},
 	}
 
@@ -320,9 +345,10 @@ func (a *sarAuthorizer) AuthorizeProject(ctx context.Context, principal Principa
 				"uid", principal.UID,
 				"groups", principal.Groups,
 				"project", projectName,
-				"group", a.group,
-				"resource", a.resource,
-				"verb", a.verb,
+				"group", attrs.Group,
+				"resource", attrs.Resource,
+				"subresource", attrs.Subresource,
+				"verb", attrs.Verb,
 				"reason", statusReason(status),
 				"evaluationError", statusEvaluationError(status),
 				"explicitDeny", status != nil && status.Denied,
@@ -433,7 +459,7 @@ func (r *httpReviewer) Review(ctx context.Context, review *SubjectAccessReview) 
 // ── Allow cache ───────────────────────────────────────────────
 
 // allowCache is a bounded, TTL'd set of ALLOW decisions keyed by
-// subject+project. Only allows are ever stored — denies are never cached, so a
+// the subject, the project and the permission asked about. Only allows are ever stored — denies are never cached, so a
 // newly granted subject is re-checked (and permitted) on their very next
 // request rather than being locked out for a TTL.
 type allowCache struct {

@@ -68,6 +68,10 @@ type Authenticator interface {
 // SubjectAccessReview can slot in behind this interface unchanged.
 type Authorizer interface {
 	AuthorizeProject(ctx context.Context, principal Principal, projectName string) error
+	// AuthorizeConversationRead decides whether principal may read what was
+	// said in projectName's conversations. Being allowed to start one, which
+	// AuthorizeProject decides, does not include that.
+	AuthorizeConversationRead(ctx context.Context, principal Principal, projectName string) error
 }
 
 var bearerRE = regexp.MustCompile(`(?i)^Bearer\s+(.+)$`)

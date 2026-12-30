@@ -183,17 +183,21 @@ token over 4096 bytes, no manifests, or more than 20), is a `400`.
 
 A turn outlives its connection. Closing the stream, a reload or a proxy
 timeout does not stop the turn: it runs to the end, is saved to history, and
-is recorded in the task store. To pick it back up, `GET .../turns/{taskId}`:
+is recorded in the task store. To pick it back up, `GET .../turns/{taskId}`.
+That returns what was said, so it takes `get` on `conversations/messages` as
+well as `create` on `conversations`: a caller who can only start turns can't
+reconnect, and gets a `403` whether or not the turn exists. `GetTask` on a
+portal turn's task needs the same two permissions.
 
 - On the replica that ran it, the reconnect replays the stream from the first
   frame, or from frame index `after` (the number of frames already received,
   the `turn` frame included), then follows the turn live. Frames are kept for
   five minutes after the turn ends.
 - Anywhere else, it sends the `turn` frame, waits for the turn to end, and
-  sends the `done` frame. On a completed turn that frame carries the whole text of the
-  answer, so it replaces whatever text the client has. It does not carry plan
-  cards or choice buttons: `plan`, `plan_result` and `options` frames are not
-  sent again. The conversation's messages hold plans and questions as text, and
+  sends the `done` frame. On a completed turn that frame carries the whole
+  text of the answer, so it replaces whatever text the client has. It does not
+  carry plan cards or choice buttons: `plan`, `plan_result` and `options`
+  frames are not sent again. The conversation's messages hold plans and questions as text, and
   the partial answer of a failed or canceled turn.
 - A turn whose replica stopped before recording its end is reported failed ten
   minutes after it started.

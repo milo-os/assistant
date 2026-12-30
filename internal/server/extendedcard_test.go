@@ -125,6 +125,10 @@ func (a *recordingAuthorizer) AuthorizeProject(ctx context.Context, p auth.Princ
 	return a.inner.AuthorizeProject(ctx, p, projectName)
 }
 
+func (a *recordingAuthorizer) AuthorizeConversationRead(ctx context.Context, p auth.Principal, projectName string) error {
+	return a.inner.AuthorizeConversationRead(ctx, p, projectName)
+}
+
 func (a *recordingAuthorizer) seen() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()

@@ -493,8 +493,11 @@ func storedTurnEnd(task *a2a.Task, staleAfter time.Duration) map[string]any {
 // finds it: in this process when it ran here, else in the task store. A turn
 // that does not exist, or belongs to another project or conversation, is a
 // 404 either way, so a caller cannot probe for other projects' task ids.
+// reads is set when the response carries what was said, which takes permission
+// to read the project's messages on top of permission to start turns. Both
+// are decided before the lookup, so a refusal says nothing about the turn.
 func chatTurnTarget(w http.ResponseWriter, r *http.Request, turns *ChatTurns, store a2astore.Store,
-	authenticator auth.Authenticator, authorizer auth.Authorizer, logger *slog.Logger,
+	authenticator auth.Authenticator, authorizer auth.Authorizer, reads bool, logger *slog.Logger,
 ) (local *chatTurn, stored *a2astore.StoredTask, ok bool) {
 	ctx := r.Context()
 	principal, err := authenticateBearer(ctx, authenticator, r)
@@ -511,6 +514,12 @@ func chatTurnTarget(w http.ResponseWriter, r *http.Request, turns *ChatTurns, st
 	if err := authorizer.AuthorizeProject(ctx, principal, projectName); err != nil {
 		writeAuthErrWith(w, logger, err, "Authorization failed")
 		return nil, nil, false
+	}
+	if reads {
+		if err := authorizer.AuthorizeConversationRead(ctx, principal, projectName); err != nil {
+			writeAuthErrWith(w, logger, err, "Authorization failed")
+			return nil, nil, false
+		}
 	}
 	if t := turns.get(taskID); t != nil {
 		if t.project != projectName || t.contextID != contextID {
@@ -542,10 +551,11 @@ func chatTurnTarget(w http.ResponseWriter, r *http.Request, turns *ChatTurns, st
 // frame included), then follows the turn live. Anywhere else it sends the turn
 // frame, waits for the turn to end, and sends its done frame, whose text is
 // the whole answer of a completed turn. A turn the task store still shows
-// running long after its deadline ends with a failed done frame.
+// running long after its deadline ends with a failed done frame. It returns
+// what was said, so the caller must be allowed to read the project's messages.
 func chatResumeHandler(turns *ChatTurns, store a2astore.Store, authenticator auth.Authenticator, authorizer auth.Authorizer, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		local, stored, ok := chatTurnTarget(w, r, turns, store, authenticator, authorizer, logger)
+		local, stored, ok := chatTurnTarget(w, r, turns, store, authenticator, authorizer, true, logger)
 		if !ok {
 			return
 		}
@@ -615,7 +625,7 @@ func waitStoredTurn(ctx context.Context, closing <-chan struct{}, out *sse.Write
 // reconnect would report as lost, is a 409 naming its state.
 func chatCancelHandler(turns *ChatTurns, store a2astore.Store, authenticator auth.Authenticator, authorizer auth.Authorizer, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		local, stored, ok := chatTurnTarget(w, r, turns, store, authenticator, authorizer, logger)
+		local, stored, ok := chatTurnTarget(w, r, turns, store, authenticator, authorizer, false, logger)
 		if !ok {
 			return
 		}

@@ -19,6 +19,7 @@ import (
 	assistanta2a "github.com/milo-os/assistant/internal/a2a"
 	"github.com/milo-os/assistant/internal/agent"
 	"github.com/milo-os/assistant/internal/agentwiring"
+	"github.com/milo-os/assistant/internal/auth"
 	"github.com/milo-os/assistant/internal/config"
 	"github.com/milo-os/assistant/internal/history"
 	"github.com/milo-os/assistant/internal/logger"
@@ -97,7 +98,13 @@ type turnServer struct {
 
 func newTurnServer(t *testing.T, runner assistanta2a.AgentRunner, store a2astore.Store) turnServer {
 	t.Helper()
-	authn, authz := testAuth()
+	_, authz := testAuth()
+	return newTurnServerWithAuthz(t, runner, store, authz)
+}
+
+func newTurnServerWithAuthz(t *testing.T, runner assistanta2a.AgentRunner, store a2astore.Store, authz auth.Authorizer) turnServer {
+	t.Helper()
+	authn, _ := testAuth()
 	turns := NewChatTurns()
 	srv := httptest.NewServer(New(Deps{
 		Config: testConfig(t), Logger: logger.Silent(),
@@ -143,6 +150,7 @@ func TestChatTurn_OnPostgres(t *testing.T) {
 		{"cancel of a lost turn", TestChatTurn_CancelOfALostTurn},
 		{"done frame carries reason", TestChatTurn_DoneFrameCarriesReason},
 		{"scoped", TestChatTurn_ResumeAndCancelAreScoped},
+		{"answer needs read permission", TestChatTurn_AnswerNeedsReadPermission},
 	} {
 		t.Run(tc.name, tc.fn)
 	}
@@ -412,6 +420,72 @@ func TestChatTurn_ResumeAndCancelAreScoped(t *testing.T) {
 				t.Errorf("%s %s%s: status = %d, want %d", tc.name, m.method, m.suffix, r.StatusCode, tc.want)
 			}
 		}
+	}
+}
+
+// A turn's answer goes only to a caller who may read the project's messages,
+// whichever replica is asked and whichever way: a reconnect, or an A2A GetTask
+// on the turn's task. Permission to start turns is not enough, and the refusal
+// is the same whether or not the turn exists. Cancel returns nothing that was
+// said, so it stays open to a caller who can only start turns.
+func TestChatTurn_AnswerNeedsReadPermission(t *testing.T) {
+	store := newTestTaskStore(t)
+	runner := newGatedRunner()
+	_, full := testAuth()
+	createOnly := createOnlyAuthorizer{full}
+	a := newTurnServerWithAuthz(t, runner, store, createOnly)
+	b := newTurnServerWithAuthz(t, nil, store, createOnly)
+	reader := newTurnServer(t, nil, store)
+
+	running := postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"})
+	runningID := readFramesUntil(t, running, "text_delta")[0].TaskID
+
+	refusal := func(srv *httptest.Server, id string) string {
+		t.Helper()
+		res := turnRequest(t, http.MethodGet, srv, goodToken, "c1", id, "", nil)
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusForbidden {
+			// Not read: an allowed reconnect streams until the turn ends.
+			t.Errorf("reconnect to %s: status = %d, want 403", id, res.StatusCode)
+			return ""
+		}
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	for name, srv := range map[string]*httptest.Server{"replica running it": a.srv, "another replica": b.srv} {
+		if got, unknown := refusal(srv, runningID), refusal(srv, newRequestID()); got != unknown {
+			t.Errorf("%s: refusal %q differs from the one for an unknown turn, %q", name, got, unknown)
+		}
+	}
+
+	close(runner.release)
+	waitTaskState(t, store, runningID, a2a.TaskStateCompleted)
+	get := rpc(t, b.srv, goodToken, "GetTask", map[string]any{"id": runningID}, "x")
+	body, _ := io.ReadAll(get.Body)
+	get.Body.Close()
+	if get.StatusCode != http.StatusForbidden || strings.Contains(string(body), "first second") {
+		t.Errorf("GetTask without read permission: status = %d, body %s; want 403 without the answer", get.StatusCode, body)
+	}
+
+	// With both permissions, the same turn is readable both ways.
+	frames := readChatFrames(t, turnRequest(t, http.MethodGet, reader.srv, goodToken, "c1", runningID, "", nil))
+	if len(frames) != 2 || frames[1].Text != "first second" {
+		t.Errorf("frames with read permission = %+v, want the answer", frames)
+	}
+	get = rpc(t, reader.srv, goodToken, "GetTask", map[string]any{"id": runningID}, "x")
+	body, _ = io.ReadAll(get.Body)
+	get.Body.Close()
+	if get.StatusCode != http.StatusOK || !strings.Contains(string(body), "first second") {
+		t.Errorf("GetTask with read permission: status = %d, body %s; want the answer", get.StatusCode, body)
+	}
+
+	cancel := turnRequest(t, http.MethodPost, b.srv, goodToken, "c1", runningID, "/cancel", nil)
+	cancel.Body.Close()
+	if cancel.StatusCode != http.StatusConflict {
+		t.Errorf("cancel without read permission: status = %d, want the 409 of an ended turn", cancel.StatusCode)
 	}
 }
 

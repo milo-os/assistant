@@ -193,7 +193,15 @@ func (m *authMiddleware) authorize(ctx context.Context, principal auth.Principal
 		if err != nil {
 			return m.storeUnavailable(err)
 		}
-		return m.checkTaskAccess(ctx, principal, stored.Task)
+		if err := m.checkTaskAccess(ctx, principal, stored.Task, m.authorizer.AuthorizeProject); err != nil {
+			return err
+		}
+		// A portal turn's task holds its answer, which its own reconnect
+		// endpoint gives only to a caller who may read messages.
+		if origin, _ := stored.Task.Metadata[chatTaskOriginKey].(string); origin == chatTaskOrigin && peek.Method == methodGetTask {
+			return m.checkTaskAccess(ctx, principal, stored.Task, m.authorizer.AuthorizeConversationRead)
+		}
+		return nil
 
 	case methodGetExtendedAgentCard:
 		project := tenantFromExtendedCardParams(peek.Params)
@@ -256,17 +264,20 @@ func errTaskNotYours() *auth.Error {
 	return auth.Unauthorized("Task does not belong to the requested project")
 }
 
-// checkTaskAccess decides a GetTask or CancelTask on a stored task. A task with
+// checkTaskAccess decides a GetTask or CancelTask on a stored task, by asking
+// allowed about the project that owns it. A task with
 // no recorded owner is refused, as checkContinuation does: nothing proves it
 // belongs to the caller. An authorizer denial is replaced by errTaskNotYours;
 // any other authorizer failure (a 401, an unavailable control plane) passes
 // through unchanged.
-func (m *authMiddleware) checkTaskAccess(ctx context.Context, principal auth.Principal, task *a2a.Task) error {
+func (m *authMiddleware) checkTaskAccess(ctx context.Context, principal auth.Principal, task *a2a.Task,
+	allowed func(context.Context, auth.Principal, string) error,
+) error {
 	owner := assistanta2a.ProjectName(nil, task.Metadata)
 	if owner == "" {
 		return errTaskNotYours()
 	}
-	err := m.authorizer.AuthorizeProject(ctx, principal, owner)
+	err := allowed(ctx, principal, owner)
 	var authErr *auth.Error
 	if errors.As(err, &authErr) && authErr.Status == http.StatusForbidden {
 		return errTaskNotYours()
