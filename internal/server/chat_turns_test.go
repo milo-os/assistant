@@ -15,15 +15,19 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	a2astore "github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 
+	"github.com/milo-os/assistant/agentcore"
 	assistanta2a "github.com/milo-os/assistant/internal/a2a"
+	"github.com/milo-os/assistant/internal/agent"
 	"github.com/milo-os/assistant/internal/agentwiring"
 	"github.com/milo-os/assistant/internal/config"
 	"github.com/milo-os/assistant/internal/history"
 	"github.com/milo-os/assistant/internal/logger"
+	"github.com/milo-os/assistant/internal/memory"
 	appmetrics "github.com/milo-os/assistant/internal/metrics"
 	"github.com/milo-os/assistant/internal/ratelimit"
 	"github.com/milo-os/assistant/internal/taskstore"
 	"github.com/milo-os/assistant/internal/testdb"
+	"github.com/milo-os/assistant/internal/usage"
 )
 
 // gatedRunner streams "first " at once, then waits for release (or for its
@@ -136,6 +140,7 @@ func TestChatTurn_OnPostgres(t *testing.T) {
 		{"cancel interrupts", TestChatTurn_CancelInterrupts},
 		{"cancel from another replica", TestChatTurn_CancelFromAnotherReplica},
 		{"cancel of a turn that just ended", TestChatTurn_CancelOfATurnThatJustEnded},
+		{"cancel of a lost turn", TestChatTurn_CancelOfALostTurn},
 		{"done frame carries reason", TestChatTurn_DoneFrameCarriesReason},
 		{"scoped", TestChatTurn_ResumeAndCancelAreScoped},
 	} {
@@ -523,23 +528,190 @@ func TestChatTurn_CancelOfATurnThatJustEnded(t *testing.T) {
 			}
 			b := newTurnServer(t, nil, &endingStore{Store: store, beforeWrite: tc.beforeWrite})
 
-			res := turnRequest(t, http.MethodPost, b.srv, goodToken, "c1", taskID, "/cancel", nil)
-			defer res.Body.Close()
-			if res.StatusCode != http.StatusConflict {
-				t.Fatalf("cancel status = %d, want 409", res.StatusCode)
-			}
-			var body map[string]string
-			if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
-				t.Fatal(err)
-			}
-			if body["state"] != "completed" {
-				t.Errorf("body = %v, want state completed", body)
-			}
+			assertCancelConflict(t, b.srv, taskID, "completed")
 			task := waitTaskState(t, store, taskID, a2a.TaskStateCompleted)
 			if _, ok := task.Metadata[chatTaskCancelKey]; ok {
 				t.Error("a cancel was recorded on a turn that had ended")
 			}
 		})
+	}
+}
+
+// recordingStore holds back the write that records a turn's end.
+type recordingStore struct {
+	a2astore.Store
+	release chan struct{}
+}
+
+func (s *recordingStore) Update(ctx context.Context, req *a2astore.UpdateRequest) (a2astore.TaskVersion, error) {
+	<-s.release
+	return s.Store.Update(ctx, req)
+}
+
+// assertCancelConflict cancels a turn and wants a 409 naming state.
+func assertCancelConflict(t *testing.T, srv *httptest.Server, taskID, state string) {
+	t.Helper()
+	res := turnRequest(t, http.MethodPost, srv, goodToken, "c1", taskID, "/cancel", nil)
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusConflict {
+		t.Fatalf("cancel status = %d, want 409", res.StatusCode)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body["state"] != state {
+		t.Errorf("body = %v, want state %s", body, state)
+	}
+}
+
+// On the replica that ran it, a turn is over once its run returns, not once
+// its end is recorded.
+func TestChatTurn_CancelWhileTheEndIsRecorded(t *testing.T) {
+	store := &recordingStore{Store: newTestTaskStore(t), release: make(chan struct{})}
+	runner := newGatedRunner()
+	a := newTurnServer(t, runner, store)
+
+	res := postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"})
+	taskID := readFramesUntil(t, res, "text_delta")[0].TaskID
+	close(runner.release)
+	runner.waitEnded(t)
+	turn := a.turns.get(taskID)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		turn.mu.Lock()
+		ended := turn.ended
+		turn.mu.Unlock()
+		if ended != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the run never ended")
+		}
+	}
+	if _, done, _ := turn.since(0); done {
+		t.Fatal("the end was recorded too early for this test")
+	}
+	assertCancelConflict(t, a.srv, taskID, "completed")
+	close(store.release)
+	waitTaskState(t, store, taskID, a2a.TaskStateCompleted)
+}
+
+// A turn whose replica died is refused like a reconnect reports it: failed.
+// Its task is left alone, in case the replica was only slow.
+func TestChatTurn_CancelOfALostTurn(t *testing.T) {
+	store := newTestTaskStore(t)
+	b := newTurnServer(t, nil, store)
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+		lost bool
+	}{
+		{"past the cutoff", chatTurnStaleAfter + time.Minute, true},
+		{"as long as a turn may run", agent.DefaultTurnTimeout + agent.DefaultCompactionTimeout, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			since := time.Now().Add(-tc.age).UTC()
+			taskID := newRequestID()
+			if _, err := store.Create(context.Background(), &a2a.Task{
+				ID: a2a.TaskID(taskID), ContextID: "c1",
+				Status:   a2a.TaskStatus{State: a2a.TaskStateWorking, Timestamp: &since},
+				Metadata: map[string]any{chatTaskProjectKey: project},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.lost {
+				assertCancelConflict(t, b.srv, taskID, "failed")
+			} else {
+				res := turnRequest(t, http.MethodPost, b.srv, goodToken, "c1", taskID, "/cancel", nil)
+				res.Body.Close()
+				if res.StatusCode != http.StatusAccepted {
+					t.Fatalf("cancel status = %d, want 202", res.StatusCode)
+				}
+			}
+			task := waitTaskState(t, store, taskID, a2a.TaskStateWorking)
+			if _, requested := task.Metadata[chatTaskCancelKey]; requested == tc.lost {
+				t.Errorf("cancel recorded = %v, want %v", requested, !tc.lost)
+			}
+		})
+	}
+}
+
+// A turn still allowed to run must never be given up as lost.
+func TestChatTurn_StaleCutoffOutlastsAnyTurn(t *testing.T) {
+	longest := agent.DefaultTurnTimeout + agent.DefaultCompactionTimeout
+	if chatTurnStaleAfter < 2*longest {
+		t.Fatalf("chatTurnStaleAfter = %s, want at least twice the longest turn (%s)", chatTurnStaleAfter, longest)
+	}
+}
+
+// panickingMemory is a memory store whose write panics, inside the agent's
+// memory_remember tool.
+type panickingMemory struct{ memory.Store }
+
+func (panickingMemory) Upsert(context.Context, string, string, string) error {
+	panic("tool exploded")
+}
+
+// toolCallingModel calls memory_remember when asked to "remember" and answers
+// "hello" otherwise.
+type toolCallingModel struct{}
+
+func (toolCallingModel) ModelID() string { return "tool-calling" }
+
+func (toolCallingModel) Stream(_ context.Context, req agentcore.Request) (agentcore.StreamReader, error) {
+	last := req.Messages[len(req.Messages)-1]
+	return agentcore.StreamFunc(func(send agentcore.SendFunc) {
+		if len(last.Content) == 1 && last.Content[0].Text == "remember" {
+			send(agentcore.StreamPart{Kind: agentcore.StreamPartToolCall, ToolCall: &agentcore.ToolCall{
+				ID: "1", Name: "memory_remember", Input: json.RawMessage(`{"key":"k","value":"v"}`),
+			}})
+			send(agentcore.StreamPart{Kind: agentcore.StreamPartStepFinish, FinishReason: agentcore.FinishToolCalls})
+			return
+		}
+		send(agentcore.StreamPart{Kind: agentcore.StreamPartTextDelta, Text: "hello"})
+		send(agentcore.StreamPart{Kind: agentcore.StreamPartStepFinish, FinishReason: agentcore.FinishStop})
+	}, nil), nil
+}
+
+// agentRunner drives the real agent the way agentwiring's runner does.
+type agentRunner struct{ conv *agent.Conversation }
+
+func (r agentRunner) Run(ctx context.Context, req assistanta2a.RunRequest, sink assistanta2a.RunSink) assistanta2a.RunResult {
+	stream := r.conv.Run(ctx, agent.Params{UserText: req.UserText, ProjectName: req.ProjectName, ContextID: req.ContextID})
+	defer stream.Close()
+	for {
+		ev, err := stream.Recv()
+		if err != nil {
+			break
+		}
+		if ev.Kind == agent.EventText {
+			sink.OnTextDelta(ev.Text)
+		}
+	}
+	res := stream.Result()
+	return assistanta2a.RunResult{State: assistanta2a.RunState(res.State), Text: res.Text, Error: res.Error, Reason: string(res.Reason)}
+}
+
+// A tool runs in the agent loop's own goroutine, out of reach of the turn's
+// recover. Its panic still fails only that turn, and the server serves the
+// next one.
+func TestChatTurn_ToolPanicFailsTheTurn(t *testing.T) {
+	store := newTestTaskStore(t)
+	a := newTurnServer(t, agentRunner{agent.New(agent.Deps{
+		Model: toolCallingModel{}, Memory: panickingMemory{memory.NewMemoryStore()},
+		Emitter: usage.NewEmitter(usage.EmitterConfig{}), Logger: logger.Silent(),
+	})}, store)
+
+	frames := readChatFrames(t, postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "remember"}))
+	last := frames[len(frames)-1]
+	if last.Type != "done" || last.State != "failed" || last.Reason != "internal" || last.Error != "Agent run failed" {
+		t.Fatalf("frames = %+v, want a failed done frame with reason internal", frames)
+	}
+	waitTaskState(t, store, frames[0].TaskID, a2a.TaskStateFailed)
+
+	next := readChatFrames(t, postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"}))
+	if got := next[len(next)-1]; got.State != "completed" || got.Text != "hello" {
+		t.Fatalf("next turn = %+v, want it completed", next)
 	}
 }
 

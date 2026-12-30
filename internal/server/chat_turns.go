@@ -61,8 +61,9 @@ var (
 	chatResumePollInterval = time.Second
 	// chatTurnStaleAfter is how long after its last status update a turn
 	// still marked working is given up as lost: the replica running it died
-	// or was shut down before it could record the end. It is well past the
-	// agent's turn deadline (two minutes by default).
+	// or was shut down before it could record the end. It must stay well past
+	// the longest a turn may run: the agent's turn deadline plus compaction,
+	// neither of which the service lets anyone configure.
 	chatTurnStaleAfter = 10 * time.Minute
 	// chatDrainCancelWait bounds how long [ChatTurns.Drain] waits for the
 	// turns it canceled to record their end once the grace period is gone.
@@ -111,6 +112,9 @@ type chatTurn struct {
 	mu     sync.Mutex
 	frames [][]byte
 	done   bool
+	// ended is the state the run ended in, set as soon as it returns. The
+	// done frame follows once the end is recorded, which can take seconds.
+	ended string
 	// changed is closed and replaced on every append, waking every watcher.
 	changed chan struct{}
 }
@@ -125,6 +129,23 @@ func (t *chatTurn) append(frame []byte, last bool) {
 	t.done = last
 	close(t.changed)
 	t.changed = make(chan struct{})
+}
+
+// end notes that the run returned, so a cancel from here on is too late.
+func (t *chatTurn) end(state string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ended = state
+}
+
+// requestCancel cancels the run, or returns the state it already ended in.
+func (t *chatTurn) requestCancel() (ended string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ended == "" {
+		t.cancel()
+	}
+	return t.ended
 }
 
 // since returns the frames from index i on, whether the turn has ended, and a
@@ -214,6 +235,8 @@ func (c *ChatTurns) start(ctx context.Context, s chatTurnStart) *chatTurn {
 		}
 
 		result := runChatTurn(runCtx, s, t)
+		done := doneFrame(result)
+		t.end(done["state"].(string))
 		if result.State == assistanta2a.RunFailed {
 			s.logger.Error("http.chatstream.failed", "taskId", t.id, "contextId", t.contextID,
 				"projectName", t.project, "error", result.Error, "reason", result.Reason)
@@ -221,7 +244,7 @@ func (c *ChatTurns) start(ctx context.Context, s chatTurnStart) *chatTurn {
 		if recorded {
 			finishChatTask(s.store, t, result, s.logger)
 		}
-		t.append(encodeFrame(doneFrame(result)), true)
+		t.append(encodeFrame(done), true)
 
 		time.AfterFunc(c.retain, func() {
 			c.mu.Lock()
@@ -233,8 +256,9 @@ func (c *ChatTurns) start(ctx context.Context, s chatTurnStart) *chatTurn {
 }
 
 // runChatTurn runs the agent for t. The turn has its own goroutine, so a
-// panic in the agent, a tool or the stream sink would otherwise crash the
-// server rather than one request. It is logged with its stack and becomes a
+// panic in the agent or the stream sink would otherwise crash the server
+// rather than one request. (The agent loop has a goroutine of its own, where
+// a tool panics: see [agentcore.PanicError].) It is logged with its stack and becomes a
 // failed run with reason internal, so the turn still ends, is recorded as
 // failed and sends its done frame.
 func runChatTurn(ctx context.Context, s chatTurnStart, t *chatTurn) (result assistanta2a.RunResult) {
@@ -438,13 +462,27 @@ func doneFrameFromTask(task *a2a.Task) map[string]any {
 			}
 		}
 		return doneFrame(r)
-	case a2a.TaskStateFailed:
+	case a2a.TaskStateFailed, a2a.TaskStateRejected:
 		r := assistanta2a.RunResult{State: assistanta2a.RunFailed}
 		r.Error, _ = task.Metadata[chatTaskErrorKey].(string)
 		r.Reason, _ = task.Metadata[chatTaskReasonKey].(string)
 		return doneFrame(r)
 	case a2a.TaskStateCanceled:
 		return doneFrame(assistanta2a.RunResult{State: assistanta2a.RunCanceled})
+	}
+	return nil
+}
+
+// storedTurnEnd is the done frame for a turn read back from the task store,
+// or nil while it may still be running. A turn still marked working long
+// after its deadline is lost: its replica stopped before recording the end.
+// The task is left as it is, so nothing overwrites a result that does arrive.
+func storedTurnEnd(task *a2a.Task, staleAfter time.Duration) map[string]any {
+	if frame := doneFrameFromTask(task); frame != nil {
+		return frame
+	}
+	if task.Status.Timestamp != nil && time.Since(*task.Status.Timestamp) > staleAfter {
+		return doneFrame(assistanta2a.RunResult{State: assistanta2a.RunFailed, Error: errTurnLost, Reason: "internal"})
 	}
 	return nil
 }
@@ -546,14 +584,8 @@ func waitStoredTurn(ctx context.Context, closing <-chan struct{}, out *sse.Write
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
-		if frame := doneFrameFromTask(task); frame != nil {
+		if frame := storedTurnEnd(task, staleAfter); frame != nil {
 			_ = out.Data(encodeFrame(frame))
-			return
-		}
-		if task.Status.Timestamp != nil && time.Since(*task.Status.Timestamp) > staleAfter {
-			_ = out.Data(encodeFrame(doneFrame(assistanta2a.RunResult{
-				State: assistanta2a.RunFailed, Error: errTurnLost, Reason: "internal",
-			})))
 			return
 		}
 		select {
@@ -576,10 +608,11 @@ func waitStoredTurn(ctx context.Context, closing <-chan struct{}, out *sse.Write
 
 // chatCancelHandler serves POST
 // /chat/conversations/{contextId}/turns/{taskId}/cancel: stop a running turn.
-// It answers 202 once the cancel is under way; the turn then ends canceled
-// (stored in history as interrupted) and its done frame says so. A turn
-// running on another replica is canceled through the task store within a
-// couple of seconds. A turn that already ended is a 409 naming its state.
+// It answers 202 once the cancel is requested, not once the turn stopped; the
+// done frame says how it ended, normally canceled (stored in history as
+// interrupted). A turn running on another replica is canceled through the task
+// store within a couple of seconds. A turn that already ended, or that a
+// reconnect would report as lost, is a 409 naming its state.
 func chatCancelHandler(turns *ChatTurns, store a2astore.Store, authenticator auth.Authenticator, authorizer auth.Authorizer, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		local, stored, ok := chatTurnTarget(w, r, turns, store, authenticator, authorizer, logger)
@@ -587,21 +620,19 @@ func chatCancelHandler(turns *ChatTurns, store a2astore.Store, authenticator aut
 			return
 		}
 		if local != nil {
-			if _, done, _ := local.since(0); done {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": "The turn already ended"})
+			if state := local.requestCancel(); state != "" {
+				writeTurnEnded(w, state)
 				return
 			}
-			local.cancel()
 			logger.Info("http.chatstream.canceled", "taskId", local.id, "via", "local")
 			writeJSON(w, http.StatusAccepted, map[string]string{"state": "canceling"})
 			return
 		}
 		// The turn can end between the read above and the write below, so the
 		// state that decides is the one the write is based on.
-		var ended *a2a.Task
+		var ended map[string]any
 		err := updateChatTask(r.Context(), store, string(stored.Task.ID), func(task *a2a.Task) bool {
-			if task.Status.State.Terminal() {
-				ended = task
+			if ended = storedTurnEnd(task, turns.staleAfter); ended != nil {
 				return false
 			}
 			task.Metadata[chatTaskCancelKey] = true
@@ -613,15 +644,15 @@ func chatCancelHandler(turns *ChatTurns, store a2astore.Store, authenticator aut
 			return
 		}
 		if ended != nil {
-			conflict := map[string]any{"error": "The turn already ended"}
-			if frame := doneFrameFromTask(ended); frame != nil {
-				conflict["state"] = frame["state"]
-			}
-			writeJSON(w, http.StatusConflict, conflict)
+			writeTurnEnded(w, ended["state"])
 			return
 		}
 		writeJSON(w, http.StatusAccepted, map[string]string{"state": "canceling"})
 	}
+}
+
+func writeTurnEnded(w http.ResponseWriter, state any) {
+	writeJSON(w, http.StatusConflict, map[string]any{"error": "The turn already ended", "state": state})
 }
 
 // startSSE sends the event-stream response headers.
