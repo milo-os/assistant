@@ -187,7 +187,8 @@ is recorded in the task store. To pick it back up, `GET .../turns/{taskId}`.
 That returns what was said, so it takes `get` on `conversations/messages` as
 well as `create` on `conversations`: a caller who can only start turns can't
 reconnect, and gets a `403` whether or not the turn exists. `GetTask` on a
-portal turn's task needs the same two permissions.
+portal turn's task needs the same two permissions, and an A2A message can't
+continue one.
 
 - On the replica that ran it, the reconnect replays the stream from the first
   frame, or from frame index `after` (the number of frames already received,

@@ -461,6 +461,15 @@ func TestChatTurn_AnswerNeedsReadPermission(t *testing.T) {
 		}
 	}
 
+	// Continuing the running turn over A2A could be answered with its answer.
+	for _, method := range []string{"SendMessage", "SendStreamingMessage"} {
+		res := rpc(t, b.srv, goodToken, method, continueParams(a2a.TaskID(runningID), project, "and?"), "x")
+		res.Body.Close()
+		if res.StatusCode != http.StatusForbidden {
+			t.Errorf("%s on a portal turn: status = %d, want 403", method, res.StatusCode)
+		}
+	}
+
 	close(runner.release)
 	waitTaskState(t, store, runningID, a2a.TaskStateCompleted)
 	get := rpc(t, b.srv, goodToken, "GetTask", map[string]any{"id": runningID}, "x")

@@ -198,7 +198,7 @@ func (m *authMiddleware) authorize(ctx context.Context, principal auth.Principal
 		}
 		// A portal turn's task holds its answer, which its own reconnect
 		// endpoint gives only to a caller who may read messages.
-		if origin, _ := stored.Task.Metadata[chatTaskOriginKey].(string); origin == chatTaskOrigin && peek.Method == methodGetTask {
+		if peek.Method == methodGetTask && isPortalTurn(stored.Task) {
 			return m.checkTaskAccess(ctx, principal, stored.Task, m.authorizer.AuthorizeConversationRead)
 		}
 		return nil
@@ -240,7 +240,9 @@ func (m *authMiddleware) authorize(ctx context.Context, principal auth.Principal
 // project other than the one the request was authorized for. An unknown task
 // passes (the library answers TaskNotFound); a task with no recorded owner is
 // refused, since nothing proves it belongs to the caller. The error never names
-// the owning project.
+// the owning project. A portal turn is refused too: it has its own run, a
+// second one would write into the same task, and the answer to the message
+// could be the turn's, which the caller may not be allowed to read.
 func (m *authMiddleware) checkContinuation(ctx context.Context, taskID a2a.TaskID, project string) error {
 	stored, err := m.taskStore.Get(ctx, taskID)
 	if errors.Is(err, a2a.ErrTaskNotFound) {
@@ -253,7 +255,17 @@ func (m *authMiddleware) checkContinuation(ctx context.Context, taskID a2a.TaskI
 	if owner == "" || owner != project {
 		return errTaskNotYours()
 	}
+	if isPortalTurn(stored.Task) {
+		return auth.Unauthorized("A portal turn can't be continued")
+	}
 	return nil
+}
+
+// isPortalTurn reports whether task records a turn of the chat stream
+// endpoint, which holds the turn's answer.
+func isPortalTurn(task *a2a.Task) bool {
+	origin, _ := task.Metadata[chatTaskOriginKey].(string)
+	return origin == chatTaskOrigin
 }
 
 // errTaskNotYours is the one refusal for a stored task the caller may not
