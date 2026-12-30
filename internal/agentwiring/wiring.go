@@ -34,6 +34,7 @@ import (
 	appmetrics "github.com/milo-os/assistant/internal/metrics"
 	"github.com/milo-os/assistant/internal/plantoken"
 	"github.com/milo-os/assistant/internal/projectapi"
+	"github.com/milo-os/assistant/internal/taskstore"
 	"github.com/milo-os/assistant/internal/usage"
 )
 
@@ -276,7 +277,17 @@ func NewRunner(ctx context.Context, cfg *config.Config, log *slog.Logger, metric
 	// for thirty days. Without Postgres there is no such ledger, so
 	// resources_apply is not offered at all (planning still is).
 	var execApprovals, planApprovals execapproval.Store
+	// The turns every replica is running, in the task table the server records
+	// them in. Without it a yes to a draft sends nothing.
+	var runningTurns agent.RunningTurns
 	if cfg.ConversationStoreURL != "" {
+		tasks, err := taskstore.NewPostgresStore(ctx, cfg.ConversationStoreURL, log)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		runningTurns = tasks
+		prevTasksCleanup := cleanup
+		cleanup = func() { prevTasksCleanup(); tasks.Close() }
 		pg, err := execapproval.NewPostgresStore(ctx, cfg.ConversationStoreURL)
 		if err != nil {
 			return nil, nil, nil, err
@@ -329,6 +340,7 @@ func NewRunner(ctx context.Context, cfg *config.Config, log *slog.Logger, metric
 		ExecApprovalKey:                   execApprovalKey,
 		ExecApprovals:                     execApprovals,
 		PlanApprovals:                     planApprovals,
+		RunningTurns:                      runningTurns,
 		AllowPrivateCapabilityNetworks:    cfg.AllowPrivateCapabilityNetworks,
 		AllowInsecureCredentialForwarding: cfg.AllowInsecureCredentialForwarding,
 		CapabilityIdentityForwardHosts:    cfg.CapabilityIdentityForwardHosts,

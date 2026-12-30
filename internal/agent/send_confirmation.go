@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/milo-os/assistant/agentcore"
@@ -61,14 +62,18 @@ var confirmedSends = map[string]confirmedSend{
 // draft freely, and a call sends only when, checked here against what this
 // service itself stored and received,
 //
-//   - the person's current message is a plain yes and nothing else, and
+//   - the person's current message is a plain yes and nothing else,
 //   - the reply just before it, which is what they answered, contains every
-//     text in the draft word for word.
+//     text in the draft word for word, and
+//   - no other reply in the conversation was being written when the yes came,
+//     or is now: it could be a new draft the person asked for.
 //
 // Anything else is a draft again, and one text is sent once in a conversation.
-// Without a stored conversation to look in and a ledger to record that in,
-// these tools only draft.
-func gateConfirmedSends(tools agentcore.ToolSet, params Params, conversations history.Store, store execapproval.Store) agentcore.ToolSet {
+// Without a stored conversation to look in, a ledger to record that in and a
+// way to see other turns, these tools only draft.
+//
+// answering is what [Conversation.answeredByYes] found when the message came.
+func gateConfirmedSends(tools agentcore.ToolSet, params Params, answering answeredYes, conversations history.Store, store execapproval.Store, turns RunningTurns) agentcore.ToolSet {
 	var gated agentcore.ToolSet
 	for name, send := range confirmedSends {
 		inner, ok := tools[name]
@@ -87,13 +92,69 @@ func gateConfirmedSends(tools agentcore.ToolSet, params Params, conversations hi
 			params:        params,
 			conversations: conversations,
 			store:         store,
-			saidYes:       params.ApprovalText == params.UserText && isPlainYes(params.ApprovalText),
+			turns:         turns,
+			saidYes:       saidPlainYes(params),
+			answering:     answering,
 		}
 	}
 	if gated == nil {
 		return tools
 	}
 	return gated
+}
+
+// saidPlainYes is whether the person's current message is a plain yes, in
+// their own words.
+func saidPlainYes(params Params) bool {
+	return params.ApprovalText == params.UserText && isPlainYes(params.ApprovalText)
+}
+
+// RunningTurns sees the turns running in a conversation on every replica.
+type RunningTurns interface {
+	// WhenIdle runs fn if no turn but ownTaskID is running in the
+	// conversation, and reports whether it did. No turn can be recorded there
+	// until fn returns. After an error, what fn did can't be relied on.
+	WhenIdle(ctx context.Context, project, contextID, ownTaskID string, fn func(context.Context) error) (bool, error)
+}
+
+// answeredYes is what a plain yes answers, as it was when the yes came.
+type answeredYes struct {
+	reply string
+	// err is why the yes can send nothing: errReplyRunning, or whatever kept
+	// this from being read.
+	err error
+}
+
+// errReplyRunning: another reply was still being written. errNotChecked: that
+// couldn't be told.
+var (
+	errReplyRunning = errors.New("another reply in this conversation is still being written")
+	errNotChecked   = errors.New("whether another reply is still being written couldn't be checked")
+)
+
+// answeredByYes looks up what the person's yes answers, before the turn does
+// anything else. A turn still running now rules this yes out for good, even if
+// it ends a moment later: a new draft that only adds text still contains the
+// old one word for word, so it would pass for a draft the person has seen.
+// That turn stores its reply before it is marked as ended, so when nothing
+// runs, the last stored reply is the latest there is.
+func (c *Conversation) answeredByYes(ctx context.Context, params Params) (a answeredYes) {
+	if c.deps.RunningTurns == nil || !saidPlainYes(params) {
+		return a
+	}
+	idle, err := c.deps.RunningTurns.WhenIdle(ctx, params.ProjectName, params.ContextID, params.TaskID, func(ctx context.Context) (err error) {
+		a.reply, err = answeredReply(ctx, c.deps.History, params)
+		return err
+	})
+	a.err = err
+	if err == nil && !idle {
+		a.err = errReplyRunning
+	}
+	if a.err != nil {
+		c.logger.Info("agent.send.yes_not_accepted", "taskId", params.TaskID,
+			"projectName", params.ProjectName, "contextId", params.ContextID, "reason", a.err.Error())
+	}
+	return a
 }
 
 // answeredReply is the reply the person's current message answers: the last
@@ -130,8 +191,11 @@ type confirmedSendTool struct {
 	params        Params
 	conversations history.Store
 	store         execapproval.Store
-	// saidYes is whether the person's current message is a plain yes.
-	saidYes bool
+	turns         RunningTurns
+	// saidYes is whether the person's current message is a plain yes, and
+	// answering what it answers.
+	saidYes   bool
+	answering answeredYes
 
 	mu   sync.Mutex
 	sent bool
@@ -153,6 +217,17 @@ const confirmationNote = "\n\nHow sending works in this conversation: calling th
 const alreadySentNote = "This exact text was already sent from this conversation, so nothing was sent just now and nothing is pending. " +
 	"If the person asks, tell them it was sent. Don't draft it or ask about it again. Only if you told them that sending failed: " +
 	"it may still have arrived, so they should check what they have sent before sending it from a new conversation."
+
+// replyRunningNote and notCheckedNote answer a yes that can't be acted on
+// because of another reply. They come without the draft: a reply that repeats
+// the old text could be stored after the new draft, and the next yes would
+// then send the old one.
+const (
+	replyRunningNote = "Nothing has been sent: another reply in this chat was still being written, and it may change what the person is " +
+		"about to send. Tell them that, and that they can say yes again once the new draft shows. Don't repeat the draft, and stop."
+	notCheckedNote = "Nothing has been sent: whether another reply in this chat is still being written, and what the person was shown, " +
+		"couldn't be checked just now. Tell them that and ask them to say yes again shortly. Don't repeat the draft, and stop."
+)
 
 // Definition is the provider's, without the confirm token argument.
 func (t *confirmedSendTool) Definition() agentcore.ToolDefinition {
@@ -203,23 +278,29 @@ func (t *confirmedSendTool) Execute(ctx context.Context, input json.RawMessage) 
 			return encodeResult(map[string]any{"alreadySent": true, "next": alreadySentNote})
 		}
 	}
+	if t.saidYes && t.answering.err != nil && !errors.Is(t.answering.err, errNotKept) {
+		return notSent(t.answering.err)
+	}
 	draft, err := t.call(ctx, args)
 	if err != nil {
 		return "", err
 	}
 	token, _ := draft[confirmTokenField].(string)
-	if problem := t.notConfirmed(ctx, args); problem != "" {
+	if problem := t.notConfirmed(args); problem != "" {
 		return encodeDraft(draft, problem)
 	}
 	if token == "" {
 		return "", errors.New("nothing was sent: the service returned no draft to confirm")
 	}
 
-	// One text is sent once in a conversation, across replicas and a client
-	// that retries.
-	fresh, err := t.store.Consume(ctx, t.params.ProjectName, t.confirmationKey(args))
+	fresh, err := t.confirm(ctx, t.confirmationKey(args))
+	if errors.Is(err, errReplyRunning) || errors.Is(err, errNotChecked) {
+		// For good, like a reply that was running when the yes came.
+		t.answering.err = err
+		return notSent(err)
+	}
 	if err != nil {
-		return "", fmt.Errorf("nothing was sent: the confirmation could not be recorded: %w", err)
+		return "", err
 	}
 	if !fresh {
 		return "", errors.New("nothing more was sent: this exact text was already sent, or tried, in this conversation. " +
@@ -237,6 +318,52 @@ func (t *confirmedSendTool) Execute(ctx context.Context, input json.RawMessage) 
 	result["next"] = "It is sent, and this is finished. Tell the person so, with its name."
 	return encodeResult(result)
 }
+
+// confirm records the person's yes under key. It fails with errReplyRunning
+// if another reply has been started or stored since they gave it, and with
+// errNotChecked if that can't be told. fresh is false when this text was
+// confirmed before: one text is sent once in a conversation, across replicas
+// and a client that retries.
+//
+// The recorded yes is the decision to send. A turn that starts after it comes
+// too late to stop this one, so the provider is called with no lock held: a
+// slow one would otherwise keep new turns in the conversation from starting.
+func (t *confirmedSendTool) confirm(ctx context.Context, key string) (fresh bool, err error) {
+	var changed bool
+	var recordErr error
+	idle, err := t.turns.WhenIdle(ctx, t.params.ProjectName, t.params.ContextID, t.params.TaskID, func(ctx context.Context) error {
+		answered, err := answeredReply(ctx, t.conversations, t.params)
+		if err != nil {
+			return err
+		}
+		if changed = answered != t.answering.reply; changed {
+			return nil
+		}
+		fresh, recordErr = t.store.Consume(ctx, t.params.ProjectName, key)
+		return recordErr
+	})
+	switch {
+	case recordErr != nil:
+		return false, fmt.Errorf("nothing was sent: the confirmation could not be recorded: %w", recordErr)
+	case err != nil:
+		if fresh {
+			// Recorded, but a turn may have started first. Nothing is sent,
+			// so the yes is given back.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+			defer cancel()
+			if err := t.store.Release(ctx, t.params.ProjectName, key); err != nil {
+				return false, fmt.Errorf("nothing was sent, but this text can't be sent from this conversation any more: %w", err)
+			}
+		}
+		return false, fmt.Errorf("%w: %w", errNotChecked, err)
+	case !idle || changed:
+		return false, errReplyRunning
+	}
+	return fresh, nil
+}
+
+// releaseTimeout bounds giving a recorded yes back.
+const releaseTimeout = 5 * time.Second
 
 // call runs the provider's tool and decodes its answer.
 func (t *confirmedSendTool) call(ctx context.Context, args map[string]json.RawMessage) (map[string]any, error) {
@@ -258,7 +385,7 @@ func (t *confirmedSendTool) call(ctx context.Context, args map[string]json.RawMe
 // notConfirmed is "" when the person was shown this text and said yes to it.
 // Otherwise it says why this call is a draft and not a send, and what to do
 // next.
-func (t *confirmedSendTool) notConfirmed(ctx context.Context, args map[string]json.RawMessage) string {
+func (t *confirmedSendTool) notConfirmed(args map[string]json.RawMessage) string {
 	if t.sent {
 		return "Nothing more has been sent: the person's yes was for one message, and it was used."
 	}
@@ -269,14 +396,13 @@ func (t *confirmedSendTool) notConfirmed(ctx context.Context, args map[string]js
 	if t.store == nil {
 		return "Nothing has been sent, and it can't be from here: there is nowhere to record the person's yes, so it could be used twice."
 	}
-	answered, err := answeredReply(ctx, t.conversations, t.params)
-	if errors.Is(err, errNotKept) {
+	if t.turns == nil {
+		return "Nothing has been sent, and it can't be from here: there is no way to know whether another reply is still being written."
+	}
+	if t.answering.err != nil {
 		return "Nothing has been sent, and it can't be from here: this conversation isn't kept, so there is no way to know the person was shown a draft."
 	}
-	if err != nil {
-		return "Nothing has been sent: what the person was shown couldn't be checked just now. Ask them to try again shortly."
-	}
-	reply := comparable(answered)
+	reply := comparable(t.answering.reply)
 	var missing []string
 	for _, field := range t.send.shown {
 		var value string
@@ -326,6 +452,16 @@ func encodeDraft(draft map[string]any, next string) (string, error) {
 	delete(draft, "expiresAt")
 	draft["next"] = next
 	return encodeResult(draft)
+}
+
+// notSent answers a yes that can't be acted on because of why, without the
+// draft.
+func notSent(why error) (string, error) {
+	note := notCheckedNote
+	if errors.Is(why, errReplyRunning) {
+		note = replyRunningNote
+	}
+	return encodeResult(map[string]any{"sent": false, "next": note})
 }
 
 func encodeResult(result map[string]any) (string, error) {

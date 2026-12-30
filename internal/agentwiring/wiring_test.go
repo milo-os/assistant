@@ -5,17 +5,23 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/a2aproject/a2a-go/v2/a2a"
 
 	assistanta2a "github.com/milo-os/assistant/internal/a2a"
 	"github.com/milo-os/assistant/internal/agent"
 	"github.com/milo-os/assistant/internal/config"
 	appmetrics "github.com/milo-os/assistant/internal/metrics"
+	"github.com/milo-os/assistant/internal/taskstore"
+	"github.com/milo-os/assistant/internal/testdb"
 )
 
 func TestResolveExecApprovalKeyRejectsResourcePlanKey(t *testing.T) {
@@ -106,6 +112,37 @@ func TestNewRunner_WarnsThatAppliesAreOffWithoutAStore(t *testing.T) {
 	}
 	if !strings.Contains(out, "level=WARN msg=confirmed_sends.disabled") {
 		t.Fatalf("boot did not warn that sending feedback is disabled:\n%s", out)
+	}
+}
+
+// With a store, the runner sees the turns other replicas recorded in it: a yes
+// said while one is running is refused.
+func TestNewRunner_SeesTurnsOnOtherReplicas(t *testing.T) {
+	dbURL := testdb.URL(t)
+	ctx := context.Background()
+	tasks, err := taskstore.NewPostgresStore(ctx, dbURL, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tasks.Close)
+	id := fmt.Sprintf("wiring-%d", time.Now().UnixNano())
+	if _, err := tasks.Create(ctx, &a2a.Task{
+		ID: a2a.TaskID(id), ContextID: id, Status: a2a.TaskStatus{State: a2a.TaskStateWorking},
+		Metadata: map[string]any{"projectName": "demo"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	cfg := loadTestConfig(t, map[string]string{"MODEL_MODE": "mock", "CONVERSATION_STORE_URL": dbURL})
+	runner, _, cleanup, err := NewRunner(ctx, cfg, slog.New(slog.NewTextHandler(&logs, nil)), appmetrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.Run(ctx, assistanta2a.RunRequest{UserText: "yes", ApprovalText: "yes", ProjectName: "demo", ContextID: id, TaskID: id + "-yes"}, &recordingSink{})
+	cleanup()
+	if !strings.Contains(logs.String(), "msg=agent.send.yes_not_accepted") {
+		t.Fatalf("the running turn was not seen:\n%s", logs.String())
 	}
 }
 

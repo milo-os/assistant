@@ -75,17 +75,43 @@ func realToken() string {
 	return string(token)
 }
 
+// fakeTurns answers whether another turn is running. The zero value is an
+// idle conversation.
+type fakeTurns struct {
+	running bool
+	// err fails the look; lost fails it after fn ran, as a lock lost midway.
+	err, lost error
+}
+
+func (f *fakeTurns) WhenIdle(ctx context.Context, _, _, _ string, fn func(context.Context) error) (bool, error) {
+	if f.err != nil || f.running {
+		return false, f.err
+	}
+	if err := fn(ctx); err != nil {
+		return false, err
+	}
+	return f.lost == nil, f.lost
+}
+
+// gate is the gated tool in the turn p starts.
+func gate(tool agentcore.Tool, p Params, conversations history.Store, ledger execapproval.Store, turns RunningTurns) agentcore.Tool {
+	answering := New(Deps{History: conversations, RunningTurns: turns}).answeredByYes(context.Background(), p)
+	name := tool.Definition().Name
+	return gateConfirmedSends(agentcore.ToolSet{name: tool}, p, answering, conversations, ledger, turns)[name]
+}
+
 // chat is one stored conversation with a gated tool in it.
 type chat struct {
 	t      *testing.T
 	store  statusStore
 	ledger execapproval.Store
+	turns  RunningTurns
 	tool   *draftThenSend
 	params Params
 }
 
 func newChat(t *testing.T, store statusStore, tool string) *chat {
-	return &chat{t: t, store: store, ledger: execapproval.NewMemoryStore(), tool: &draftThenSend{name: tool}, params: freshParams(t, "send")}
+	return &chat{t: t, store: store, ledger: execapproval.NewMemoryStore(), turns: &fakeTurns{}, tool: &draftThenSend{name: tool}, params: freshParams(t, "send")}
 }
 
 func (c *chat) replied(user, reply string, status history.TurnStatus) {
@@ -101,7 +127,7 @@ func (c *chat) replied(user, reply string, status history.TurnStatus) {
 func (c *chat) says(message string) agentcore.Tool {
 	p := c.params
 	p.UserText, p.ApprovalText = message, message
-	return gateConfirmedSends(agentcore.ToolSet{c.tool.name: c.tool}, p, c.store, c.ledger)[c.tool.name]
+	return gate(c.tool, p, c.store, c.ledger, c.turns)
 }
 
 func (c *chat) wantDraft(tool agentcore.Tool, input json.RawMessage, why string) {
@@ -250,22 +276,22 @@ func TestAYesOnlyCountsAsThePersonsOwnWords(t *testing.T) {
 	// A message put together from several parts has no approval text.
 	p := c.params
 	p.UserText = "yes"
-	gated := gateConfirmedSends(agentcore.ToolSet{c.tool.name: c.tool}, p, c.store, c.ledger)[c.tool.name]
+	gated := gate(c.tool, p, c.store, c.ledger, c.turns)
 	c.wantDraft(gated, slackArgs(""), "ask whether to send it")
 
 	// Nor does one whose text isn't all the person's.
 	p.UserText, p.ApprovalText = "yes\n\n(added by the client)", "yes"
-	gated = gateConfirmedSends(agentcore.ToolSet{c.tool.name: c.tool}, p, c.store, c.ledger)[c.tool.name]
+	gated = gate(c.tool, p, c.store, c.ledger, c.turns)
 	c.wantDraft(gated, slackArgs(""), "ask whether to send it")
 
 	// Nothing to look in: the draft still works, sending doesn't.
 	p.UserText, p.ApprovalText = "yes", "yes"
-	gated = gateConfirmedSends(agentcore.ToolSet{c.tool.name: c.tool}, p, nil, c.ledger)[c.tool.name]
+	gated = gate(c.tool, p, nil, c.ledger, c.turns)
 	c.wantDraft(gated, slackArgs(""), "isn't kept")
-	gated = gateConfirmedSends(agentcore.ToolSet{c.tool.name: c.tool}, p, c.store, nil)[c.tool.name]
+	gated = gate(c.tool, p, c.store, nil, c.turns)
 	c.wantDraft(gated, slackArgs(""), "nowhere to record")
 	p.ContextID = ""
-	gated = gateConfirmedSends(agentcore.ToolSet{c.tool.name: c.tool}, p, c.store, c.ledger)[c.tool.name]
+	gated = gate(c.tool, p, c.store, c.ledger, c.turns)
 	c.wantDraft(gated, slackArgs(""), "isn't kept")
 }
 
@@ -338,6 +364,115 @@ func TestAFailedSendIsNotTriedAgainOnTheSameYes(t *testing.T) {
 	}
 }
 
+// wantRefused checks a yes sent nothing, wasn't used up, and is answered
+// without the draft's text.
+func (c *chat) wantRefused(tool agentcore.Tool, why string) {
+	c.t.Helper()
+	out, err := tool.Execute(context.Background(), slackArgs(""))
+	if err != nil || !strings.Contains(out, "Nothing has been sent") || !strings.Contains(out, why) {
+		c.t.Errorf("out %s, err %v; want nothing sent because %q", out, err, why)
+	}
+	if strings.Contains(out, slackTitle) || strings.Contains(out, "DATABASE_URL") {
+		c.t.Errorf("the answer repeats the draft: %s", out)
+	}
+	if len(c.tool.sent) != 0 {
+		c.t.Fatalf("sent %v", c.tool.sent)
+	}
+	if used := len(c.ledger.(*countingLedger).used); used != 0 {
+		c.t.Errorf("%d confirmations were used up, want none", used)
+	}
+}
+
+// countingLedger keeps the confirmations that were consumed and not released.
+type countingLedger struct {
+	*execapproval.MemoryStore
+	used map[string]bool
+}
+
+func (l *countingLedger) Consume(ctx context.Context, project, key string) (bool, error) {
+	l.used[key] = true
+	return l.MemoryStore.Consume(ctx, project, key)
+}
+
+func (l *countingLedger) Release(ctx context.Context, project, key string) error {
+	delete(l.used, key)
+	return l.MemoryStore.Release(ctx, project, key)
+}
+
+// unreadableHistory is a stored conversation that can't be read.
+type unreadableHistory struct{ statusStore }
+
+func (unreadableHistory) Messages(context.Context, string, string) ([]history.Message, error) {
+	return nil, errors.New("connection lost")
+}
+
+func TestAYesSendsNothingUnlessNoOtherReplyIsRunning(t *testing.T) {
+	const running, unchecked = "another reply in this chat was still being written", "couldn't be checked"
+	down := errors.New("connection lost")
+	for _, tc := range []struct {
+		name string
+		// arrival and send are the state of other turns at each check.
+		arrival, send fakeTurns
+		// between happens after the yes came and before the send.
+		between func(c *chat)
+		why     string
+		// calls is how often the provider is asked, at most for a draft.
+		calls int
+	}{
+		{"running when the yes came", fakeTurns{running: true}, fakeTurns{}, nil, running, 0},
+		{"running at the send", fakeTurns{}, fakeTurns{running: true}, nil, running, 1},
+		{"unreadable when the yes came", fakeTurns{err: down}, fakeTurns{}, nil, unchecked, 0},
+		{"unreadable at the send", fakeTurns{}, fakeTurns{err: down}, nil, unchecked, 1},
+		{"the lock was lost during the send", fakeTurns{}, fakeTurns{lost: down}, nil, unchecked, 1},
+		{"the reply was unreadable at the send", fakeTurns{}, fakeTurns{}, func(c *chat) { c.store = unreadableHistory{c.store} }, unchecked, 1},
+		{"a reply that still shows the text came in between", fakeTurns{}, fakeTurns{}, func(c *chat) {
+			c.replied("Add email", shownWell+"\n\nAnd by email.", history.TurnCompleted)
+		}, running, 1},
+		{"a reply that was cut off came in between", fakeTurns{}, fakeTurns{}, func(c *chat) {
+			c.replied("Add email", "**Title:** Sl", history.TurnInterrupted)
+		}, running, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newChat(t, history.NewMemoryStore(), "feedback__submit")
+			c.ledger = &countingLedger{execapproval.NewMemoryStore(), map[string]bool{}}
+			c.replied("draft it", shownWell, history.TurnCompleted)
+			store, turns := c.store, tc.arrival
+			c.turns = &turns
+			tool := c.says("yes")
+			turns = tc.send
+			if tc.between != nil {
+				tc.between(c)
+				tool.(*confirmedSendTool).conversations = c.store
+			}
+			c.wantRefused(tool, tc.why)
+			if c.tool.calls != tc.calls {
+				t.Errorf("the provider was called %d times, want %d", c.tool.calls, tc.calls)
+			}
+			// This yes stays refused, whatever has changed since.
+			turns = fakeTurns{}
+			c.wantRefused(tool, "Nothing has been sent")
+
+			// A new one, to a reply that shows the draft, still sends it.
+			c.store = store
+			c.replied("yes", shownWell, history.TurnCompleted)
+			if _, err := c.says("yes").Execute(context.Background(), slackArgs("")); err != nil || len(c.tool.sent) != 1 {
+				t.Errorf("the next yes: err %v, sent %d, want it sent once", err, len(c.tool.sent))
+			}
+		})
+	}
+}
+
+func TestAYesSendsNothingWithoutAWayToSeeOtherTurns(t *testing.T) {
+	c := newChat(t, history.NewMemoryStore(), "feedback__submit")
+	c.ledger = &countingLedger{execapproval.NewMemoryStore(), map[string]bool{}}
+	c.replied("draft it", shownWell, history.TurnCompleted)
+	c.turns = nil
+	c.wantDraft(c.says("yes"), slackArgs(""), "no way to know whether another reply")
+	if used := len(c.ledger.(*countingLedger).used); used != 0 {
+		t.Errorf("%d confirmations were used up, want none", used)
+	}
+}
+
 func TestTheModelIsNotOfferedAToken(t *testing.T) {
 	c := newChat(t, history.NewMemoryStore(), "feedback__submit")
 	def := c.says("hello").Definition()
@@ -349,7 +484,7 @@ func TestTheModelIsNotOfferedAToken(t *testing.T) {
 	}
 	// Every other tool is left alone.
 	other := agentcore.ToolSet{"feedback__search": c.tool}
-	if got := gateConfirmedSends(other, c.params, c.store, c.ledger); got["feedback__search"] != agentcore.Tool(c.tool) {
+	if got := gateConfirmedSends(other, c.params, answeredYes{}, c.store, c.ledger, c.turns); got["feedback__search"] != agentcore.Tool(c.tool) {
 		t.Error("a tool that only reads was gated")
 	}
 }
@@ -400,7 +535,7 @@ func TestAModelThatWontWaitCannotSend(t *testing.T) {
 	run := func(message string, script ...scriptedReply) {
 		t.Helper()
 		conv := New(Deps{Model: &scriptedModel{script: script}, Source: fakeSource{docs: []capability.CapabilityDocument{doc}},
-			History: store, PlanApprovals: ledger, Emitter: noopEmitter(), AllowPrivateCapabilityNetworks: true})
+			History: store, PlanApprovals: ledger, RunningTurns: &fakeTurns{}, Emitter: noopEmitter(), AllowPrivateCapabilityNetworks: true})
 		stream := conv.Run(auth.ContextWithBearerToken(context.Background(), "caller-token"),
 			Params{UserText: message, ApprovalText: message, ProjectName: "project", ContextID: "context"})
 		drainEvents(t, stream)
