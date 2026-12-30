@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -18,6 +19,8 @@ import (
 
 	assistanta2a "github.com/milo-os/assistant/internal/a2a"
 	"github.com/milo-os/assistant/internal/auth"
+	"github.com/milo-os/assistant/internal/config"
+	appmetrics "github.com/milo-os/assistant/internal/metrics"
 	"github.com/milo-os/assistant/internal/sse"
 	"github.com/milo-os/assistant/internal/taskstore"
 )
@@ -34,6 +37,10 @@ import (
 // a client that reconnects there gets the whole stream replayed. A client
 // that reconnects to another replica waits on the task store instead and gets
 // the final frame once the turn ends.
+//
+// Both what runs and what is kept are limited, on each replica by itself: the
+// turns one user has running (see [ChatTurns.acquire]) and the memory all
+// frames take (see [ChatTurns.shrink]).
 
 // Task metadata keys the chat turn path writes. projectName is the key the
 // A2A auth middleware and the Postgres task store already read.
@@ -45,6 +52,18 @@ const (
 	chatTaskErrorKey      = "error"
 	chatTaskCancelKey     = "cancelRequested"
 	chatTaskRecordTimeout = 10 * time.Second
+)
+
+const (
+	// chatTurnTail is how many of its newest frames a turn keeps when the
+	// rest are dropped, so a client that is keeping up misses nothing.
+	chatTurnTail = 32
+	// chatFrameOverhead is what holding a frame costs beyond its bytes: its
+	// slice header.
+	chatFrameOverhead = 24
+	// chatTurnRetryAfter is the Retry-After of a turn refused because its
+	// user has too many running. Any of them can end at any time.
+	chatTurnRetryAfter = 5 * time.Second
 )
 
 // Tunables, as vars so tests can shorten them. [NewChatTurns] copies them, so
@@ -81,9 +100,20 @@ const errTurnNotRecorded = "The assistant couldn't start this reply. Please try 
 // through [Deps], and calls [ChatTurns.Drain] on shutdown so detached turns
 // get to finish; [New] makes its own when none is given.
 type ChatTurns struct {
+	limits  config.ChatTurnsConfig
+	metrics *appmetrics.Metrics
+
+	// mu is taken before a turn's own mu, never while holding it.
 	mu    sync.Mutex
 	turns map[string]*chatTurn
-	wg    sync.WaitGroup
+	// running holds the running turns, first started first, and finished the
+	// ended ones still kept, first ended first.
+	running, finished []*chatTurn
+	// slots counts each user's running turns.
+	slots map[string]int
+	// buffered is the memory the frames of every turn in turns take.
+	buffered int64
+	wg       sync.WaitGroup
 	// closing is closed when the server starts shutting down, ending every
 	// stream that watches a turn (see [ChatTurns.AttachTo]).
 	closing     chan struct{}
@@ -92,10 +122,13 @@ type ChatTurns struct {
 	retain, cancelPoll, resumePoll, staleAfter, drainWait time.Duration
 }
 
-// NewChatTurns returns an empty registry.
-func NewChatTurns() *ChatTurns {
+// NewChatTurns returns an empty registry that keeps to limits.
+func NewChatTurns(limits config.ChatTurnsConfig, metrics *appmetrics.Metrics) *ChatTurns {
 	return &ChatTurns{
+		limits:     limits,
+		metrics:    metrics,
 		turns:      map[string]*chatTurn{},
+		slots:      map[string]int{},
 		closing:    make(chan struct{}),
 		retain:     chatTurnRetain,
 		cancelPoll: chatCancelPollInterval,
@@ -105,15 +138,126 @@ func NewChatTurns() *ChatTurns {
 	}
 }
 
+// acquire takes one of user's slots for a running turn, or reports that all
+// are taken. The caller gives it back with release.
+func (c *ChatTurns) acquire(user string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.limits.MaxRunningPerUser > 0 && c.slots[user] >= c.limits.MaxRunningPerUser {
+		return false
+	}
+	c.slots[user]++
+	return true
+}
+
+func (c *ChatTurns) release(user string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.slots[user]--; c.slots[user] <= 0 {
+		delete(c.slots, user)
+	}
+}
+
+// add starts tracking t as running.
+func (c *ChatTurns) add(t *chatTurn) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.turns[t.id] = t
+	c.running = append(c.running, t)
+	c.metrics.SetChatTurnsRunning(len(c.running))
+}
+
+// finish moves t from the running turns to the finished ones, kept until the
+// retention time is over or [ChatTurns.shrink] drops it. stored is whether the
+// task store has its end.
+func (c *ChatTurns) finish(t *chatTurn, stored bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t.stored = stored
+	c.running = slices.DeleteFunc(c.running, func(o *chatTurn) bool { return o == t })
+	c.finished = append(c.finished, t)
+	// By id: a timer holding t would keep a dropped turn in memory, uncounted.
+	id := t.id
+	time.AfterFunc(c.retain, func() { c.forget(id) })
+	c.metrics.SetChatTurnsRunning(len(c.running))
+	c.shrink()
+}
+
+// forget drops a finished turn, if it is still kept.
+func (c *ChatTurns) forget(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := c.turns[id]
+	if t == nil {
+		return
+	}
+	delete(c.turns, id)
+	c.finished = slices.DeleteFunc(c.finished, func(o *chatTurn) bool { return o == t })
+	c.buffered -= t.held()
+	c.metrics.SetChatFramesBuffered(c.buffered)
+}
+
+// grew counts n more bytes of frames, and makes room if that is too many.
+func (c *ChatTurns) grew(n int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.buffered += n
+	c.shrink()
+}
+
+// shrink drops frames until the rest fit the limit. No answer is lost by it.
+//
+// Finished turns go first, first ended first: a reconnect to one is served
+// from the task store. One whose end isn't stored there keeps its newest
+// frames, since its done frame is the only copy a reconnect can get. If that
+// isn't enough, running turns are cut to their newest frames, first started
+// first. Those newest frames can add up to more than the limit; they are the
+// only thing that can. The caller holds c.mu.
+func (c *ChatTurns) shrink() {
+	defer func() { c.metrics.SetChatFramesBuffered(c.buffered) }()
+	over := func() bool {
+		return c.limits.MaxBufferedBytes > 0 && c.buffered > c.limits.MaxBufferedBytes
+	}
+	if !over() {
+		return
+	}
+	c.finished = slices.DeleteFunc(c.finished, func(t *chatTurn) bool {
+		if !over() {
+			return false
+		}
+		// Cut even when dropped: a slow client may still be reading it.
+		c.buffered -= t.trim()
+		if !t.stored {
+			return false
+		}
+		delete(c.turns, t.id)
+		c.buffered -= t.held()
+		return true
+	})
+	for _, t := range c.running {
+		if !over() {
+			return
+		}
+		c.buffered -= t.trim()
+	}
+}
+
 // chatTurn is one turn's frames, in the order they were streamed, the last
 // being its done frame once it ends.
 type chatTurn struct {
 	id, project, contextID string
 	cancel                 context.CancelFunc
+	turns                  *ChatTurns
+	// stored is set by [ChatTurns.finish] and guarded by its mu.
+	stored bool
 
-	mu     sync.Mutex
-	frames [][]byte
-	done   bool
+	mu sync.Mutex
+	// frames holds the turn frame, then every later one but the first
+	// dropped of them.
+	frames  [][]byte
+	dropped int
+	size    int64 // what frames takes in memory
+	done    bool
 	// ended is the state the run ended in, set as soon as it returns. The
 	// done frame follows once the end is recorded, which can take seconds.
 	ended string
@@ -121,16 +265,52 @@ type chatTurn struct {
 	changed chan struct{}
 }
 
+func frameSize(frame []byte) int64 { return int64(cap(frame)) + chatFrameOverhead }
+
 func (t *chatTurn) append(frame []byte, last bool) {
+	if t.add(frame, last) {
+		t.turns.grew(frameSize(frame))
+	}
+}
+
+func (t *chatTurn) add(frame []byte, last bool) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.done {
-		return
+		return false
 	}
 	t.frames = append(t.frames, frame)
+	t.size += frameSize(frame)
 	t.done = last
 	close(t.changed)
 	t.changed = make(chan struct{})
+	return true
+}
+
+// held is what t's frames take in memory.
+func (t *chatTurn) held() int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.size
+}
+
+// trim drops all but the turn frame and the newest frames, and returns the
+// memory that freed.
+func (t *chatTurn) trim() (freed int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	drop := len(t.frames) - 1 - chatTurnTail
+	if drop <= 0 {
+		return 0
+	}
+	for _, f := range t.frames[1 : 1+drop] {
+		freed += frameSize(f)
+	}
+	// A new slice, so the old one and the frames in it can be collected.
+	t.frames = append([][]byte{t.frames[0]}, t.frames[1+drop:]...)
+	t.dropped += drop
+	t.size -= freed
+	return freed
 }
 
 // end notes that the run returned, so a cancel from here on is too late.
@@ -150,16 +330,31 @@ func (t *chatTurn) requestCancel() (ended string) {
 	return t.ended
 }
 
-// since returns the frames from index i on, whether the turn has ended, and a
-// channel closed on the next append.
-func (t *chatTurn) since(i int) ([][]byte, bool, <-chan struct{}) {
+// next returns the frame at index i and the index after it, or a nil frame
+// while there is none. end is set when the turn has ended and nothing follows
+// that frame. changed is closed on the next append.
+//
+// A reader whose next frame was dropped gets nothing more until the turn ends,
+// then its done frame, which carries the whole answer. That is what a
+// reconnect to another replica gets.
+func (t *chatTurn) next(i int) (frame []byte, after int, end bool, changed <-chan struct{}) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	var out [][]byte
-	if i < len(t.frames) {
-		out = t.frames[i:len(t.frames):len(t.frames)]
+	total := t.dropped + len(t.frames)
+	if i > 0 && i <= t.dropped {
+		if !t.done {
+			return nil, i, false, t.changed
+		}
+		i = total - 1
 	}
-	return out, t.done, t.changed
+	if i >= total {
+		return nil, i, t.done, t.changed
+	}
+	at := i
+	if i > 0 {
+		at -= t.dropped
+	}
+	return t.frames[at], i + 1, t.done && i+1 == total, t.changed
 }
 
 func (c *ChatTurns) get(id string) *chatTurn {
@@ -208,6 +403,8 @@ type chatTurnStart struct {
 	store  a2astore.Store
 	logger *slog.Logger
 	req    assistanta2a.RunRequest
+	// user is who holds the slot this turn runs in. start gives it back.
+	user string
 }
 
 // start records the turn in the task store, then runs it on a context
@@ -219,16 +416,14 @@ func (c *ChatTurns) start(ctx context.Context, s chatTurnStart) *chatTurn {
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	t := &chatTurn{
 		id: s.req.TaskID, project: s.req.ProjectName, contextID: s.req.ContextID,
-		cancel: cancel, changed: make(chan struct{}),
+		cancel: cancel, turns: c, changed: make(chan struct{}),
 	}
+	c.add(t)
 	t.append(encodeFrame(map[string]any{"type": "turn", "taskId": t.id, "contextId": t.contextID}), false)
 
 	recordErr := createChatTask(runCtx, s.store, t)
 	recorded := s.store != nil && recordErr == nil
 
-	c.mu.Lock()
-	c.turns[t.id] = t
-	c.mu.Unlock()
 	c.wg.Add(1)
 
 	go func() {
@@ -253,16 +448,11 @@ func (c *ChatTurns) start(ctx context.Context, s chatTurnStart) *chatTurn {
 			s.logger.Error("http.chatstream.failed", "taskId", t.id, "contextId", t.contextID,
 				"projectName", t.project, "error", result.Error, "reason", result.Reason)
 		}
-		if recorded {
-			finishChatTask(s.store, t, result, s.logger)
-		}
+		stored := recorded && finishChatTask(s.store, t, result, s.logger)
+		// Before the done frame, so a client that sees it can send again.
+		c.release(s.user)
 		t.append(encodeFrame(done), true)
-
-		time.AfterFunc(c.retain, func() {
-			c.mu.Lock()
-			delete(c.turns, t.id)
-			c.mu.Unlock()
-		})
+		c.finish(t, stored)
 	}()
 	return t
 }
@@ -342,18 +532,21 @@ func streamTurn(ctx context.Context, closing <-chan struct{}, out *sse.Writer, t
 	defer stopKeepAlive()
 	i := after
 	for {
-		frames, done, changed := t.since(i)
-		if done {
+		frame, next, end, changed := t.next(i)
+		if end {
 			stopKeepAlive()
 		}
-		for _, f := range frames {
-			if err := out.Data(f); err != nil {
+		if frame != nil {
+			if err := out.Data(frame); err != nil {
 				return
 			}
-			i++
+			i = next
 		}
-		if done {
+		if end {
 			return
+		}
+		if frame != nil {
+			continue
 		}
 		select {
 		case <-changed:
@@ -413,8 +606,8 @@ func updateChatTask(ctx context.Context, store a2astore.Store, id string, edit f
 
 // finishChatTask records how the turn ended. It runs after the turn, on its
 // own bounded context, so a turn canceled by the user still gets its end
-// written.
-func finishChatTask(store a2astore.Store, t *chatTurn, r assistanta2a.RunResult, logger *slog.Logger) {
+// written. It reports whether the end was written.
+func finishChatTask(store a2astore.Store, t *chatTurn, r assistanta2a.RunResult, logger *slog.Logger) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), chatTaskRecordTimeout)
 	defer cancel()
 	now := time.Now().UTC()
@@ -439,6 +632,7 @@ func finishChatTask(store a2astore.Store, t *chatTurn, r assistanta2a.RunResult,
 	if err != nil {
 		logger.Warn("http.chatstream.task_finish_failed", "taskId", t.id, "error", err.Error())
 	}
+	return err == nil
 }
 
 // watchForCancel cancels t when another replica records a cancel request on

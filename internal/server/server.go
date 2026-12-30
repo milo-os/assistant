@@ -174,7 +174,7 @@ func New(deps Deps) http.Handler {
 	// stream's first frame carried. See chat_turns.go.
 	turns := deps.ChatTurns
 	if turns == nil {
-		turns = NewChatTurns()
+		turns = NewChatTurns(deps.Config.ChatTurns, deps.Metrics)
 	}
 	mux.Handle("POST /chat/conversations/{contextId}/sendmessage", chatStreamHandler(deps.Runner, turns, store, deps.ChatLimiter, deps.Authenticator, deps.Authorizer, logger))
 	mux.Handle("GET /chat/conversations/{contextId}/turns/{taskId}", chatResumeHandler(turns, store, deps.Authenticator, deps.Authorizer, logger))

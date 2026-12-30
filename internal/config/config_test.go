@@ -606,3 +606,33 @@ func TestLoad_ChatRateLimitInvalid(t *testing.T) {
 		t.Errorf("a non-number limit was accepted: %v", err)
 	}
 }
+
+func TestLoad_ChatTurnLimits(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want ChatTurnsConfig
+	}{
+		{"defaults", nil, ChatTurnsConfig{MaxRunningPerUser: 10, MaxBufferedBytes: 64 << 20}},
+		{"set", map[string]string{"CHAT_MAX_RUNNING_TURNS": "3", "CHAT_MAX_BUFFERED_BYTES": "1000"}, ChatTurnsConfig{MaxRunningPerUser: 3, MaxBufferedBytes: 1000}},
+		{"off", map[string]string{"CHAT_MAX_RUNNING_TURNS": "0", "CHAT_MAX_BUFFERED_BYTES": "0"}, ChatTurnsConfig{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := load(t, tc.env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ChatTurns != tc.want {
+				t.Errorf("chat turn limits = %+v, want %+v", cfg.ChatTurns, tc.want)
+			}
+		})
+	}
+	for _, field := range []string{"CHAT_MAX_RUNNING_TURNS", "CHAT_MAX_BUFFERED_BYTES"} {
+		for _, bad := range []string{"-1", "lots", "64Mi"} {
+			if _, err := load(t, map[string]string{field: bad}); !hasFieldError(t, err, field) {
+				t.Errorf("%s=%s was accepted: %v", field, bad, err)
+			}
+		}
+	}
+}

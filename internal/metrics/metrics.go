@@ -107,6 +107,15 @@ type Metrics struct {
 	CapabilityScopeDropped *prometheus.CounterVec
 
 	ChatRateLimited *prometheus.CounterVec
+
+	// ChatTurnsRunning is assistant_chat_turns_running, the portal chat turns
+	// this replica is running. No user label, for the reason there is no
+	// project label above.
+	ChatTurnsRunning prometheus.Gauge
+	// ChatFramesBuffered is assistant_chat_frames_buffered_bytes, the memory
+	// taken by the frames this replica keeps for reconnects, of running and
+	// finished turns.
+	ChatFramesBuffered prometheus.Gauge
 }
 
 // New builds an unregistered Metrics set. The caller that owns a Prometheus
@@ -169,6 +178,14 @@ func New() *Metrics {
 			Name: "assistant_chat_rate_limited_total",
 			Help: "Chat turns refused because the caller exceeded the chat rate limit, by route.",
 		}, []string{"route"}),
+		ChatTurnsRunning: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "assistant_chat_turns_running",
+			Help: "Portal chat turns this replica is running.",
+		}),
+		ChatFramesBuffered: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "assistant_chat_frames_buffered_bytes",
+			Help: "Memory taken by the portal chat frames this replica keeps for reconnects, in bytes.",
+		}),
 	}
 }
 
@@ -180,7 +197,7 @@ func (m *Metrics) Collectors() []prometheus.Collector {
 		m.TurnDuration, m.ToolCalls, m.ModelCallDuration, m.CompactionTotal, m.GapReportTotal,
 		m.CapabilityFetchTotal, m.CapabilityFetchDuration, m.CapabilityCacheEntryAge,
 		m.CapabilityCacheEntries, m.CapabilityStatusWriteTotal, m.CapabilityScopeDropped,
-		m.ChatRateLimited,
+		m.ChatRateLimited, m.ChatTurnsRunning, m.ChatFramesBuffered,
 	}
 }
 
@@ -297,4 +314,18 @@ func (m *Metrics) RecordChatRateLimited(route string) {
 		return
 	}
 	m.ChatRateLimited.WithLabelValues(route).Inc()
+}
+
+func (m *Metrics) SetChatTurnsRunning(n int) {
+	if m == nil {
+		return
+	}
+	m.ChatTurnsRunning.Set(float64(n))
+}
+
+func (m *Metrics) SetChatFramesBuffered(bytes int64) {
+	if m == nil {
+		return
+	}
+	m.ChatFramesBuffered.Set(float64(bytes))
 }

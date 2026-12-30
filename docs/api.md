@@ -109,6 +109,8 @@ Deviations (intentional, documented):
   seconds and a `{"error": ...}` body. The chat endpoint answers the same
   way, and the apiserver's `sendmessage` answers a `TooManyRequests`
   Status. See `CHAT_RATE_LIMIT` in [configuration.md](configuration.md).
+  The chat endpoint also answers it to a user with `CHAT_MAX_RUNNING_TURNS`
+  turns already running.
 - **`SendStreamingMessage`** does not surface intermediate tool-call
   events as SSE frames — the metering pipeline and the provider MCP
   server log are the authoritative record of a tool invocation.
@@ -198,7 +200,9 @@ continue a portal turn, and `CancelTask` can't stop one: both are a `403`.
 - On the replica that ran it, the reconnect replays the stream from the first
   frame, or from frame index `after` (the number of frames already received,
   the `turn` frame included), then follows the turn live. Frames are kept for
-  five minutes after the turn ends.
+  five minutes after the turn ends, or less once the replica reaches
+  `CHAT_MAX_BUFFERED_BYTES`: a finished turn it dropped is answered as below,
+  and so is a reconnect that needs frames dropped from a running turn.
 - Anywhere else, it sends the `turn` frame, waits for the turn to end, and
   sends the `done` frame. On a completed turn that frame carries the whole
   text of the answer, so it replaces whatever text the client has. It does not

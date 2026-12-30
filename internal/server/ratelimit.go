@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/milo-os/assistant/internal/auth"
 	"github.com/milo-os/assistant/internal/ratelimit"
@@ -22,10 +23,14 @@ func admitTurn(w http.ResponseWriter, r *http.Request, limiter *ratelimit.Limite
 	if ok {
 		return true
 	}
+	writeTooManyRequests(w, wait)
+	return false
+}
+
+func writeTooManyRequests(w http.ResponseWriter, wait time.Duration) {
 	seconds := ratelimit.RetryAfterSeconds(wait)
 	w.Header().Set("Retry-After", strconv.Itoa(seconds))
 	writeJSON(w, http.StatusTooManyRequests, map[string]string{
 		"error": fmt.Sprintf("Too many chat requests, try again in %d seconds", seconds),
 	})
-	return false
 }
