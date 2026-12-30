@@ -293,7 +293,22 @@ func TestLateYes_WhileTheChangeIsStillBeingWritten(t *testing.T) {
 // replyRunning is part of what the model hears when a yes came too early.
 const replyRunning = "another reply in this chat was still being written"
 
-// The same, with the change asked for over A2A.
+// Canceling the change over A2A doesn't stop it, so it must not make the chat
+// look idle either.
+func TestLateYes_AfterAnA2ACancelOfTheChange(t *testing.T) {
+	c := newLateYesChat(t)
+	change := heldTurn("", showing(newDraft))
+	id := c.starts(c.a, askChange, change)
+	rpc(t, c.b.srv, goodToken, "CancelTask", map[string]any{"id": id}, 1).Body.Close()
+
+	c.script("yes", &turnScript{send: oldDraft, reply: "Nothing was sent."})
+	c.says(c.b, "yes")
+	c.provider.wantSent(t)
+	c.wantAnswer("yes", replyRunning)
+	c.finishes(id, change)
+}
+
+// As in the first test, but with the change asked for over A2A.
 func TestLateYes_WhileAnA2ATurnIsRunning(t *testing.T) {
 	c := newLateYesChat(t)
 	change := c.script(askChange, heldTurn("", showing(newDraft)))
