@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,8 @@ import (
 	"github.com/milo-os/assistant/internal/config"
 	"github.com/milo-os/assistant/internal/history"
 	"github.com/milo-os/assistant/internal/logger"
+	appmetrics "github.com/milo-os/assistant/internal/metrics"
+	"github.com/milo-os/assistant/internal/ratelimit"
 	"github.com/milo-os/assistant/internal/taskstore"
 	"github.com/milo-os/assistant/internal/testdb"
 )
@@ -132,6 +135,7 @@ func TestChatTurn_OnPostgres(t *testing.T) {
 		{"resume of a lost turn fails", TestChatTurn_ResumeOfALostTurnFails},
 		{"cancel interrupts", TestChatTurn_CancelInterrupts},
 		{"cancel from another replica", TestChatTurn_CancelFromAnotherReplica},
+		{"cancel of a turn that just ended", TestChatTurn_CancelOfATurnThatJustEnded},
 		{"done frame carries reason", TestChatTurn_DoneFrameCarriesReason},
 		{"scoped", TestChatTurn_ResumeAndCancelAreScoped},
 	} {
@@ -463,6 +467,103 @@ func TestChatTurn_CancelFromAnotherReplica(t *testing.T) {
 		t.Fatalf("turn ended %s, want canceled", r.State)
 	}
 	waitTaskState(t, store, taskID, a2a.TaskStateCanceled)
+}
+
+// endingStore completes a task just after its first read, or just before its
+// first write, as the replica running the turn can while another replica
+// handles a cancel.
+type endingStore struct {
+	a2astore.Store
+	beforeWrite bool
+	once        sync.Once
+}
+
+func (s *endingStore) end(ctx context.Context, id a2a.TaskID) (err error) {
+	s.once.Do(func() {
+		err = updateChatTask(ctx, s.Store, string(id), func(task *a2a.Task) bool {
+			task.Status.State = a2a.TaskStateCompleted
+			return true
+		})
+	})
+	return err
+}
+
+func (s *endingStore) Get(ctx context.Context, id a2a.TaskID) (*a2astore.StoredTask, error) {
+	stored, err := s.Store.Get(ctx, id)
+	if err == nil && !s.beforeWrite {
+		err = s.end(ctx, id)
+	}
+	return stored, err
+}
+
+func (s *endingStore) Update(ctx context.Context, req *a2astore.UpdateRequest) (a2astore.TaskVersion, error) {
+	if s.beforeWrite {
+		if err := s.end(ctx, req.Task.ID); err != nil {
+			return a2astore.TaskVersionMissing, err
+		}
+	}
+	return s.Store.Update(ctx, req)
+}
+
+// A turn that ends while its cancel is being handled is a conflict, like one
+// that ended before, and its task is left as it ended.
+func TestChatTurn_CancelOfATurnThatJustEnded(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		beforeWrite bool
+	}{
+		{"after the first read", false},
+		{"before the write", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestTaskStore(t)
+			taskID := newRequestID()
+			if !createChatTask(context.Background(), store, &chatTurn{id: taskID, project: project, contextID: "c1"}, logger.Silent()) {
+				t.Fatal("could not create the task")
+			}
+			b := newTurnServer(t, nil, &endingStore{Store: store, beforeWrite: tc.beforeWrite})
+
+			res := turnRequest(t, http.MethodPost, b.srv, goodToken, "c1", taskID, "/cancel", nil)
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusConflict {
+				t.Fatalf("cancel status = %d, want 409", res.StatusCode)
+			}
+			var body map[string]string
+			if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body["state"] != "completed" {
+				t.Errorf("body = %v, want state completed", body)
+			}
+			task := waitTaskState(t, store, taskID, a2a.TaskStateCompleted)
+			if _, ok := task.Metadata[chatTaskCancelKey]; ok {
+				t.Error("a cancel was recorded on a turn that had ended")
+			}
+		})
+	}
+}
+
+// A message refused by the chat rate limit starts no detached turn.
+func TestChatTurn_RateLimitedStartsNoTurn(t *testing.T) {
+	shortTurnTimers(t)
+	authn, authz := testAuth()
+	turns := NewChatTurns()
+	srv := httptest.NewServer(New(Deps{
+		Config: testConfig(t), Logger: logger.Silent(),
+		Authenticator: authn, Authorizer: authz, Runner: failingRunner{},
+		TaskStore: newTestTaskStore(t), ChatTurns: turns,
+		ChatLimiter: ratelimit.New(ratelimit.NewMemoryStore(), 1, 24*time.Hour, logger.Silent(), appmetrics.New()),
+	}))
+	defer srv.Close()
+
+	readChatFrames(t, postChatStream(t, srv, goodToken, "c1", project, map[string]any{"text": "hi"}))
+	assertTooManyRequests(t, postChatStream(t, srv, goodToken, "c1", project, map[string]any{"text": "again"}))
+
+	turns.mu.Lock()
+	defer turns.mu.Unlock()
+	if len(turns.turns) != 1 {
+		t.Fatalf("%d turns started, want only the admitted one", len(turns.turns))
+	}
 }
 
 // failingRunner fails with the given reason.

@@ -596,12 +596,12 @@ func chatCancelHandler(turns *ChatTurns, store a2astore.Store, authenticator aut
 			writeJSON(w, http.StatusAccepted, map[string]string{"state": "canceling"})
 			return
 		}
-		if frame := doneFrameFromTask(stored.Task); frame != nil {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "The turn already ended", "state": frame["state"]})
-			return
-		}
+		// The turn can end between the read above and the write below, so the
+		// state that decides is the one the write is based on.
+		var ended *a2a.Task
 		err := updateChatTask(r.Context(), store, string(stored.Task.ID), func(task *a2a.Task) bool {
 			if task.Status.State.Terminal() {
+				ended = task
 				return false
 			}
 			task.Metadata[chatTaskCancelKey] = true
@@ -610,6 +610,14 @@ func chatCancelHandler(turns *ChatTurns, store a2astore.Store, authenticator aut
 		if err != nil {
 			logger.Error("http.chatstream.cancel_record_failed", "taskId", string(stored.Task.ID), "error", err.Error())
 			writeAuthError(w, http.StatusInternalServerError, "Could not cancel the turn")
+			return
+		}
+		if ended != nil {
+			conflict := map[string]any{"error": "The turn already ended"}
+			if frame := doneFrameFromTask(ended); frame != nil {
+				conflict["state"] = frame["state"]
+			}
+			writeJSON(w, http.StatusConflict, conflict)
 			return
 		}
 		writeJSON(w, http.StatusAccepted, map[string]string{"state": "canceling"})
