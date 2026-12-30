@@ -819,9 +819,10 @@ func TestChatTurns_DrainWaitsThenCancels(t *testing.T) {
 	res := postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"})
 	taskID := readFramesUntil(t, res, "text_delta")[0].TaskID
 
+	// Taken first, so the grace period can't start before the clock does.
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	start := time.Now()
 	a.turns.Drain(ctx)
 	if waited := time.Since(start); waited < 50*time.Millisecond {
 		t.Fatalf("Drain returned after %s, before the grace period", waited)
