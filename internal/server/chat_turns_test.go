@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -690,8 +691,8 @@ func TestChatTurn_CancelOfATurnThatJustEnded(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTestTaskStore(t)
 			taskID := newRequestID()
-			if !createChatTask(context.Background(), store, &chatTurn{id: taskID, project: project, contextID: "c1"}, logger.Silent()) {
-				t.Fatal("could not create the task")
+			if err := createChatTask(context.Background(), store, &chatTurn{id: taskID, project: project, contextID: "c1"}); err != nil {
+				t.Fatal(err)
 			}
 			b := newTurnServer(t, nil, &endingStore{Store: store, beforeWrite: tc.beforeWrite})
 
@@ -844,7 +845,10 @@ func (toolCallingModel) Stream(_ context.Context, req agentcore.Request) (agentc
 type agentRunner struct{ conv *agent.Conversation }
 
 func (r agentRunner) Run(ctx context.Context, req assistanta2a.RunRequest, sink assistanta2a.RunSink) assistanta2a.RunResult {
-	stream := r.conv.Run(ctx, agent.Params{UserText: req.UserText, ProjectName: req.ProjectName, ContextID: req.ContextID})
+	stream := r.conv.Run(ctx, agent.Params{
+		UserText: req.UserText, ApprovalText: req.ApprovalText,
+		ProjectName: req.ProjectName, ContextID: req.ContextID, TaskID: req.TaskID,
+	})
 	defer stream.Close()
 	for {
 		ev, err := stream.Recv()
@@ -973,6 +977,30 @@ func TestChatTurn_PanicFailsTheTurn(t *testing.T) {
 	again := readChatFrames(t, postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "again"}))
 	if got := again[len(again)-1]; got.Type != "done" || got.State != "failed" {
 		t.Fatalf("second turn frames = %+v, want the server still serving", again)
+	}
+}
+
+// unrecordableStore can't record a new turn.
+type unrecordableStore struct{ a2astore.Store }
+
+func (unrecordableStore) Create(context.Context, *a2a.Task) (a2astore.TaskVersion, error) {
+	return a2astore.TaskVersionMissing, errors.New("connection lost")
+}
+
+// Other replicas can't see a turn that isn't recorded, so it doesn't run: a
+// yes sent meanwhile would be taken as one to the reply before it.
+func TestChatTurn_UnrecordedTurnDoesNotRun(t *testing.T) {
+	runner := newGatedRunner()
+	close(runner.release)
+	a := newTurnServer(t, runner, unrecordableStore{newTestTaskStore(t)})
+
+	frames := readChatFrames(t, postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"}))
+	if last := frames[len(frames)-1]; len(frames) != 2 || last.Type != "done" || last.State != "failed" ||
+		last.Reason != "internal" || last.Error != errTurnNotRecorded {
+		t.Fatalf("frames = %+v, want the turn frame and a failed done frame", frames)
+	}
+	if len(runner.started) != 0 {
+		t.Fatal("the agent ran a turn that isn't recorded")
 	}
 }
 

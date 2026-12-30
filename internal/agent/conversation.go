@@ -171,6 +171,10 @@ type Deps struct {
 	// again. Nil removes resources_apply from the model's tools; planning
 	// stays available.
 	PlanApprovals execapproval.Store
+	// RunningTurns tells whether another turn is still being written in the
+	// same conversation, on any replica. A yes to a draft sends nothing while
+	// one is, and never without this (see gateConfirmedSends).
+	RunningTurns RunningTurns
 	// GapReports backs the report_capability_gap__<service> tools: lets
 	// the model flag that a provider service is missing a tool or lookup
 	// a user needed, written to THAT PROVIDER's own project (see
@@ -274,7 +278,8 @@ type Params struct {
 	ProjectName string
 	// ContextID is the A2A contextId == conversation id == metering resource.
 	ContextID string
-	// TaskID is the A2A task id, used for logging.
+	// TaskID is the A2A task id, used for logging and to tell this turn from
+	// another one in the same conversation (see [RunningTurns]).
 	TaskID string
 	// MessageID is the transport's identity for this message (A2A's
 	// messageId), empty where the transport has none. Plan approvals do not
@@ -403,6 +408,10 @@ func (c *Conversation) composeObserver(params Params) func(capability.Capability
 // Composition always happens; the MCP sessions are always closed and usage is
 // always metered (best-effort) when the stream finalizes.
 func (c *Conversation) Run(ctx context.Context, params Params) *Stream {
+	// First of all, so it is as close as it can be to what the person saw
+	// when they said yes.
+	answering := c.answeredByYes(ctx, params)
+
 	docs, loaded := c.loadDocuments(ctx, params)
 
 	var (
@@ -494,7 +503,7 @@ func (c *Conversation) Run(ctx context.Context, params Params) *Stream {
 		model = &approvedPlanModel{inner: model, approval: *a}
 	}
 	gatedTools = gateApplyTool(gatedTools, params, c.deps.PlanApprovals)
-	gatedTools = gateConfirmedSends(gatedTools, params, c.deps.History, c.deps.PlanApprovals)
+	gatedTools = gateConfirmedSends(gatedTools, params, answering, c.deps.History, c.deps.PlanApprovals, c.deps.RunningTurns)
 	gatedTools = withChoiceTool(gatedTools, params.Surface)
 	inner := agentcore.Run(turnCtx, agentcore.LoopOptions{
 		Model:           model,

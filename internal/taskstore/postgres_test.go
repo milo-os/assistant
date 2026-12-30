@@ -197,3 +197,116 @@ func TestPostgresStore_TenantIsolation(t *testing.T) {
 		t.Fatalf("no-grant caller saw %d tasks, want 0", len(none.Tasks))
 	}
 }
+
+// createRunning adds a task in state whose status is age old, or has no time
+// when age is negative.
+func createRunning(t *testing.T, s *PostgresStore, id, project, contextID string, state a2a.TaskState, age time.Duration) {
+	t.Helper()
+	task := taskFor(id, project, contextID)
+	task.Status.State = state
+	if age >= 0 {
+		at := time.Now().Add(-age)
+		task.Status.Timestamp = &at
+	}
+	if _, err := s.Create(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPostgresStore_WhenIdle(t *testing.T) {
+	s := newTestStore(t)
+	for _, tc := range []struct {
+		name string
+		add  func(project, contextID, own string)
+		want bool
+	}{
+		{"nothing there", func(_, _, _ string) {}, true},
+		{"working", func(p, c, own string) { createRunning(t, s, own+"-2", p, c, a2a.TaskStateWorking, 0) }, false},
+		{"submitted, which has no time", func(p, c, own string) { createRunning(t, s, own+"-2", p, c, a2a.TaskStateSubmitted, -1) }, false},
+		{"running for as long as a turn may", func(p, c, own string) {
+			createRunning(t, s, own+"-2", p, c, a2a.TaskStateWorking, StaleAfter-time.Minute)
+		}, false},
+		{"lost", func(p, c, own string) {
+			createRunning(t, s, own+"-2", p, c, a2a.TaskStateWorking, StaleAfter+time.Second)
+		}, true},
+		{"ended", func(p, c, own string) { createRunning(t, s, own+"-2", p, c, a2a.TaskStateCompleted, 0) }, true},
+		{"its own", func(p, c, own string) { createRunning(t, s, own, p, c, a2a.TaskStateWorking, 0) }, true},
+		{"in another chat", func(p, c, own string) { createRunning(t, s, own+"-2", p, c+"-2", a2a.TaskStateWorking, 0) }, true},
+		{"in another project", func(p, c, own string) { createRunning(t, s, own+"-2", p+"-2", c, a2a.TaskStateWorking, 0) }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+			project, contextID, own := "proj-"+suffix, "ctx-"+suffix, "own-"+suffix
+			tc.add(project, contextID, own)
+			ran := false
+			idle, err := s.WhenIdle(context.Background(), project, contextID, own, func(context.Context) error { ran = true; return nil })
+			if err != nil || idle != tc.want || ran != tc.want {
+				t.Errorf("idle %v, ran %v, err %v; want %v", idle, ran, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPostgresStore_WhenIdleFails(t *testing.T) {
+	s := newTestStore(t)
+	never := func(context.Context) error { t.Error("it ran"); return nil }
+	for _, key := range [][2]string{{"", "ctx"}, {"proj", ""}} {
+		if idle, err := s.WhenIdle(context.Background(), key[0], key[1], "own", never); idle || err == nil {
+			t.Errorf("%q: idle %v, err %v; want an error", key, idle, err)
+		}
+	}
+	want := errors.New("no")
+	if idle, err := s.WhenIdle(context.Background(), "proj", "ctx", "own", func(context.Context) error { return want }); idle || !errors.Is(err, want) {
+		t.Errorf("idle %v, err %v; want what fn returned", idle, err)
+	}
+	s.Close()
+	if idle, err := s.WhenIdle(context.Background(), "proj", "ctx", "own", never); idle || err == nil {
+		t.Errorf("closed: idle %v, err %v; want an error", idle, err)
+	}
+}
+
+// A task created while fn runs waits for it, on another replica too, and the
+// next check sees it.
+func TestPostgresStore_CreateWaitsForWhenIdle(t *testing.T) {
+	a, b := newTestStore(t), newTestStore(t)
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	project, contextID := "proj-"+suffix, "ctx-"+suffix
+
+	created := make(chan error, 1)
+	idle, err := a.WhenIdle(ctx, project, contextID, "own", func(ctx context.Context) error {
+		go func() {
+			_, err := b.Create(context.Background(), taskFor("late-"+suffix, project, contextID))
+			created <- err
+		}()
+		// Postgres itself says when the insert is waiting for the lock.
+		for waiting := false; !waiting; {
+			if err := a.pool.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM pg_locks w JOIN pg_locks h USING (locktype, database, classid, objid, objsubid)
+				WHERE w.locktype = 'advisory' AND NOT w.granted AND h.granted AND h.pid = ANY(pg_blocking_pids(w.pid))
+				  AND (h.classid::bigint << 32 | h.objid::bigint) = $1)`, conversationLock(project, contextID)).Scan(&waiting); err != nil {
+				return fmt.Errorf("the insert never waited for the lock: %w", err)
+			}
+		}
+		// Another chat isn't held up.
+		if _, err := b.Create(ctx, taskFor("other-"+suffix, project, contextID+"-2")); err != nil {
+			return err
+		}
+		select {
+		case err := <-created:
+			return fmt.Errorf("the task was created while the lock was held (err %v)", err)
+		default:
+			return nil
+		}
+	})
+	if err != nil || !idle {
+		t.Fatalf("idle %v, err %v", idle, err)
+	}
+	if err := <-created; err != nil {
+		t.Fatal(err)
+	}
+	idle, err = a.WhenIdle(ctx, project, contextID, "own", func(context.Context) error { return nil })
+	if err != nil || idle {
+		t.Fatalf("idle %v, err %v; want the new task seen", idle, err)
+	}
+}

@@ -84,7 +84,7 @@ somebody else in the person's name and can't be taken back, but they aren't
 resources with a plan. Their provider has two steps of its own, a draft that
 returns a token and a send that needs it, and that alone stops nothing: the
 model could do both in one turn. So Patch keeps the token to itself
-(`internal/agent/send_confirmation.go`) and sends only when both of these hold,
+(`internal/agent/send_confirmation.go`) and sends only when all of these hold,
 checked against what it stored and received and not against anything the model
 says:
 
@@ -93,12 +93,24 @@ says:
 - **The reply just before it shows the draft word for word.** That is the last
   message stored in the conversation, with markdown ignored. A reply that was
   cut off, or a digest of older messages, doesn't count.
+- **No other reply in that conversation is running.** The person may have asked
+  for a change, lost the connection, and said yes while the new draft was still
+  being written. Patch looks when the yes arrives and again just before it
+  sends, in the task table every replica records its turns in. A yes that comes
+  too early sends nothing, even if the other reply ends a moment later. The
+  person is told why, and can say yes again once the new draft shows. A turn
+  whose replica died stops counting ten minutes after its last status update.
+  If Patch can't tell, it sends nothing.
 
 Anything else is another draft, with a note to the model on what to do next.
 The same text is sent once in a conversation, recorded in the plan approvals
 ledger for 30 days: the reply to a send can quote what was sent, and "ok
-thanks" to that reads as a yes. Without a stored conversation and that ledger
-these tools can only draft.
+thanks" to that reads as a yes. Without a stored conversation, that ledger
+and the task table these tools can only draft.
+
+A conversation turn run by the apiserver's `sendmessage` isn't recorded as a
+task, so a yes doesn't see one that is still running. It does see the reply
+once it is stored.
 
 This relies on clients showing a reply as it was stored. A client that shortened
 or rewrote a reply would let a person say yes to words they didn't see.
