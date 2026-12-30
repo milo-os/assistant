@@ -26,6 +26,7 @@ import (
 	"github.com/milo-os/assistant/internal/memory"
 	appmetrics "github.com/milo-os/assistant/internal/metrics"
 	"github.com/milo-os/assistant/internal/ratelimit"
+	"github.com/milo-os/assistant/internal/sse"
 	"github.com/milo-os/assistant/internal/taskstore"
 	"github.com/milo-os/assistant/internal/testdb"
 	"github.com/milo-os/assistant/internal/usage"
@@ -1049,3 +1050,47 @@ func readFramesUntilOpen(t *testing.T, res *http.Response, stop string) []chatFr
 type nopReadCloser struct{ io.Reader }
 
 func (nopReadCloser) Close() error { return nil }
+
+// slowDone is a client that takes a while to read the done frame, so
+// heartbeats that come due meanwhile are waiting to be written after it.
+type slowDone struct{ *httptest.ResponseRecorder }
+
+func (s slowDone) Flush() {
+	if strings.Contains(s.Body.String(), `"type":"done"`) {
+		time.Sleep(50 * chatStreamKeepAlive)
+	}
+}
+
+// The done frame is the last thing sent, on the replica that ran the turn and
+// on one that reads it back from the task store: the heartbeat stops first.
+func TestChatTurn_NothingFollowsTheDoneFrame(t *testing.T) {
+	old := chatStreamKeepAlive
+	chatStreamKeepAlive = time.Millisecond
+	t.Cleanup(func() { chatStreamKeepAlive = old })
+	done := encodeFrame(doneFrame(assistanta2a.RunResult{State: assistanta2a.RunCompleted, Text: "ok"}))
+
+	for _, tc := range []struct {
+		name   string
+		stream func(*sse.Writer)
+	}{
+		{"replica that ran it", func(out *sse.Writer) {
+			turn := &chatTurn{changed: make(chan struct{})}
+			turn.append(done, true)
+			streamTurn(context.Background(), nil, out, turn, 0)
+		}},
+		{"from the task store", func(out *sse.Writer) {
+			ended := &a2astore.StoredTask{Task: &a2a.Task{ID: "t1", ContextID: "c1", Status: a2a.TaskStatus{
+				State: a2a.TaskStateCompleted, Message: a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("ok")),
+			}}}
+			waitStoredTurn(context.Background(), nil, out, nil, ended, time.Second, time.Minute, logger.Silent())
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := slowDone{httptest.NewRecorder()}
+			tc.stream(sse.NewWriter(client, client))
+			if body := client.Body.String(); !strings.HasSuffix(body, "data: "+string(done)+"\n\n") {
+				t.Errorf("the stream did not end on the done frame: %q", body)
+			}
+		})
+	}
+}
