@@ -16,7 +16,9 @@ package taskstore
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,6 +55,13 @@ const (
 	// bounds so a caller sees identical paging semantics on either backend.
 	defaultPageSize = 50
 	maxPageSize     = 100
+
+	// StaleAfter is how long after its last status update a task still marked
+	// running is given up as lost: the replica running it died or was shut
+	// down before it could record the end. It must stay well past the longest
+	// a turn may run: the agent's turn deadline plus compaction, neither of
+	// which the service lets anyone configure.
+	StaleAfter = 10 * time.Minute
 )
 
 // schema is the durable task table. Tasks are stored as JSONB keyed by task ID
@@ -151,6 +160,8 @@ func (s *PostgresStore) Ping(ctx context.Context) error {
 // Create implements [a2astore.Store]: it inserts a new task at version 1,
 // denormalizing the owning project and context onto their columns for scoped
 // listing. Returns [a2astore.ErrTaskAlreadyExists] when the ID already exists.
+// The insert takes the conversation's lock, so it waits for a
+// [PostgresStore.WhenIdle] callback in the same conversation to finish.
 func (s *PostgresStore) Create(ctx context.Context, task *a2a.Task) (a2astore.TaskVersion, error) {
 	ctx, cancel := context.WithTimeout(ctx, dbOpTimeout)
 	defer cancel()
@@ -160,7 +171,15 @@ func (s *PostgresStore) Create(ctx context.Context, task *a2a.Task) (a2astore.Ta
 		return a2astore.TaskVersionMissing, fmt.Errorf("task store: marshal task: %w", err)
 	}
 	const version = a2astore.TaskVersion(1)
-	tag, err := s.pool.Exec(ctx,
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return a2astore.TaskVersionMissing, fmt.Errorf("task store: begin create: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockConversation(ctx, tx, projectOf(task), task.ContextID); err != nil {
+		return a2astore.TaskVersionMissing, err
+	}
+	tag, err := tx.Exec(ctx,
 		`INSERT INTO a2a_tasks (task_id, project_name, context_id, state, version, task, updated_at)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7)
 		 ON CONFLICT (task_id) DO NOTHING`,
@@ -172,7 +191,74 @@ func (s *PostgresStore) Create(ctx context.Context, task *a2a.Task) (a2astore.Ta
 	if tag.RowsAffected() == 0 {
 		return a2astore.TaskVersionMissing, a2astore.ErrTaskAlreadyExists
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return a2astore.TaskVersionMissing, fmt.Errorf("task store: commit create: %w", err)
+	}
 	return version, nil
+}
+
+// lockConversation takes the lock that orders new tasks in one conversation
+// against [PostgresStore.WhenIdle]. It is held until tx ends.
+func lockConversation(ctx context.Context, tx pgx.Tx, project, contextID string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, conversationLock(project, contextID)); err != nil {
+		return fmt.Errorf("task store: lock conversation: %w", err)
+	}
+	return nil
+}
+
+// conversationLock is the number a conversation's lock goes by. Two that
+// share one only wait for each other.
+func conversationLock(project, contextID string) int64 {
+	sum := sha256.Sum256([]byte("a2a_tasks\x00" + project + "\x00" + contextID))
+	return int64(binary.BigEndian.Uint64(sum[:8]))
+}
+
+// WhenIdle runs fn if no task but ownTaskID is running in the conversation,
+// and reports whether it did. No task can be created in the conversation
+// until fn returns, so one is either seen here or starts after what fn did.
+// New turns wait on fn: it must be short, and use the context it is given.
+//
+// Running means submitted or working, and not lost (see [StaleAfter]). A task
+// submitted over A2A has no status time yet, so the row's own stands in. The
+// row is never older than its status, which lets the index on it bound the
+// search.
+//
+// An error means the answer isn't known, or that the lock may have been lost
+// while fn ran.
+func (s *PostgresStore) WhenIdle(ctx context.Context, project, contextID, ownTaskID string, fn func(context.Context) error) (bool, error) {
+	if project == "" || contextID == "" {
+		return false, errors.New("task store: a project and a context are required")
+	}
+	ctx, cancel := context.WithTimeout(ctx, dbOpTimeout)
+	defer cancel()
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return false, fmt.Errorf("task store: begin idle check: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockConversation(ctx, tx, project, contextID); err != nil {
+		return false, err
+	}
+	var running bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM a2a_tasks
+		 WHERE project_name = $1 AND context_id = $2 AND task_id <> $3 AND state IN ($4, $5)
+		   AND updated_at > $6
+		   AND COALESCE((task->'status'->>'timestamp')::timestamptz, updated_at) > $6)`,
+		project, contextID, ownTaskID, string(a2a.TaskStateSubmitted), string(a2a.TaskStateWorking),
+		s.now().Add(-StaleAfter)).Scan(&running); err != nil {
+		return false, fmt.Errorf("task store: look for a running task: %w", err)
+	}
+	if running {
+		return false, nil
+	}
+	if err := fn(ctx); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("task store: end idle check: %w", err)
+	}
+	return true, nil
 }
 
 // Update implements [a2astore.Store]: it replaces the stored task under
