@@ -17,6 +17,8 @@ The service exports Prometheus metrics covering the stages of a turn.
 | `assistant_history_compaction_total` | Conversations summarized |
 | `assistant_gap_report_total` | Capability gaps recorded |
 | `assistant_chat_rate_limited_total` | Chat turns refused for exceeding `CHAT_RATE_LIMIT` |
+| `assistant_chat_turns_running` | Portal chat turns a replica is running |
+| `assistant_chat_frames_buffered_bytes` | Memory a replica uses for the frames it keeps for reconnects |
 
 Compaction and gap reports are product signals rather than health signals.
 Rising compaction means conversations are outgrowing context; rising gap

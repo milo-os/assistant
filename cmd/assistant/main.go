@@ -142,7 +142,7 @@ func run() error {
 	if durableTasks != nil {
 		deps.TaskStore = durableTasks
 	}
-	chatTurns := server.NewChatTurns()
+	chatTurns := server.NewChatTurns(cfg.ChatTurns, metrics)
 	deps.ChatTurns = chatTurns
 	app := server.New(deps)
 
@@ -170,6 +170,8 @@ func run() error {
 		"usageGateway", nullable(cfg.Usage.GatewayURL),
 		"chatRateLimit", cfg.ChatRateLimit.Limit,
 		"chatRateLimitWindow", cfg.ChatRateLimit.Window.String(),
+		"chatMaxRunningTurns", cfg.ChatTurns.MaxRunningPerUser,
+		"chatMaxBufferedBytes", cfg.ChatTurns.MaxBufferedBytes,
 	)
 
 	// Serve until a signal arrives, then drain in-flight requests.

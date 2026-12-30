@@ -116,6 +116,11 @@ func chatStreamHandler(runner assistanta2a.AgentRunner, turns *ChatTurns, store 
 		if !admitTurn(w, r, limiter, principal, "chat") {
 			return
 		}
+		if !turns.acquire(principal.Subject) {
+			logger.Info("http.chatstream.too_many_running", "contextId", contextID, "projectName", projectName)
+			writeTooManyRequests(w, chatTurnRetryAfter)
+			return
+		}
 
 		// Same step authMiddleware applies in front of POST /a2a: only past
 		// this point does the caller's own credential go downstream, so
@@ -128,10 +133,12 @@ func chatStreamHandler(runner assistanta2a.AgentRunner, turns *ChatTurns, store 
 
 		out, ok := startSSE(w)
 		if !ok {
+			turns.release(principal.Subject)
 			return
 		}
 
 		turn := turns.start(ctx, chatTurnStart{
+			user:   principal.Subject,
 			runner: runner,
 			store:  store,
 			logger: logger,

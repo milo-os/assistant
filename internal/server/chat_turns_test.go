@@ -107,7 +107,7 @@ func newTurnServer(t *testing.T, runner assistanta2a.AgentRunner, store a2astore
 func newTurnServerWithAuthz(t *testing.T, runner assistanta2a.AgentRunner, store a2astore.Store, authz auth.Authorizer) turnServer {
 	t.Helper()
 	authn, _ := testAuth()
-	turns := NewChatTurns()
+	turns := NewChatTurns(config.ChatTurnsConfig{}, nil)
 	srv := httptest.NewServer(New(Deps{
 		Config: testConfig(t), Logger: logger.Silent(),
 		Authenticator: authn, Authorizer: authz, Runner: runner,
@@ -756,7 +756,7 @@ func TestChatTurn_CancelWhileTheEndIsRecorded(t *testing.T) {
 			t.Fatal("the run never ended")
 		}
 	}
-	if _, done, _ := turn.since(0); done {
+	if _, _, ended, _ := turn.next(1 << 20); ended {
 		t.Fatal("the end was recorded too early for this test")
 	}
 	assertCancelConflict(t, a.srv, taskID, "completed")
@@ -890,7 +890,7 @@ func TestChatTurn_ToolPanicFailsTheTurn(t *testing.T) {
 func TestChatTurn_RateLimitedStartsNoTurn(t *testing.T) {
 	shortTurnTimers(t)
 	authn, authz := testAuth()
-	turns := NewChatTurns()
+	turns := NewChatTurns(config.ChatTurnsConfig{}, nil)
 	srv := httptest.NewServer(New(Deps{
 		Config: testConfig(t), Logger: logger.Silent(),
 		Authenticator: authn, Authorizer: authz, Runner: failingRunner{},
@@ -1036,7 +1036,7 @@ func TestChatTurns_ShutdownWithAnAttachedClient(t *testing.T) {
 	store := newTestTaskStore(t)
 	runner := newGatedRunner()
 	authn, authz := testAuth()
-	turns := NewChatTurns()
+	turns := NewChatTurns(config.ChatTurnsConfig{}, nil)
 	ts := httptest.NewUnstartedServer(New(Deps{
 		Config: testConfig(t), Logger: logger.Silent(),
 		Authenticator: authn, Authorizer: authz, Runner: runner,
@@ -1102,7 +1102,7 @@ func TestChatTurn_NothingFollowsTheDoneFrame(t *testing.T) {
 		stream func(*sse.Writer)
 	}{
 		{"replica that ran it", func(out *sse.Writer) {
-			turn := &chatTurn{changed: make(chan struct{})}
+			turn := &chatTurn{turns: NewChatTurns(config.ChatTurnsConfig{}, nil), changed: make(chan struct{})}
 			turn.append(done, true)
 			streamTurn(context.Background(), nil, out, turn, 0)
 		}},

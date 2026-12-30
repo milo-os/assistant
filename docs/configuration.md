@@ -36,9 +36,41 @@ Environment variables, model backends, and the authentication/authorization seam
 | `USAGE_GATEWAY_API_KEY` | — | Optional `x-api-key` for the collector. A plaintext collector is refused at boot and at emit time unless `ALLOW_INSECURE_CREDENTIAL_FORWARDING` is on |
 | `CHAT_RATE_LIMIT` | `300` | Chat turns one caller may start per window, counted across `POST /chat/conversations/{contextId}/sendmessage`, `POST /a2a` `SendMessage`/`SendStreamingMessage` and the apiserver's `conversations/sendmessage`. Keyed on the authenticated user. A turn past the limit answers `429` with `Retry-After`. `0` disables the limit. The count lives in the `CONVERSATION_STORE_URL` database, so every replica of both binaries shares one budget; without a database it is per process |
 | `CHAT_RATE_LIMIT_WINDOW` | `1m` | Length of the fixed window `CHAT_RATE_LIMIT` counts over, as a Go duration of at least `1s` |
+| `CHAT_MAX_RUNNING_TURNS` | `10` | Portal chat turns one user may have running at once. A turn past the limit isn't started and answers the same `429` with `Retry-After` as `CHAT_RATE_LIMIT`. It holds per replica, so across N replicas a user can have up to N times as many. `0` disables the limit. See [Limits on portal chat turns](#limits-on-portal-chat-turns) |
+| `CHAT_MAX_BUFFERED_BYTES` | `67108864` (64 MiB) | Memory one replica may use for the stream frames it keeps so clients can reconnect, of running and finished portal chat turns together. `0` disables the limit. See [Limits on portal chat turns](#limits-on-portal-chat-turns) |
 
 > `GATEWAY_URL` (AI gateway, model traffic) is distinct from
 > `USAGE_GATEWAY_URL` (the metering collector) — different subsystems.
+
+## Limits on portal chat turns
+
+A portal chat turn keeps running when its client disconnects, and its frames
+stay in memory for five minutes after it ends so a client can reconnect to it.
+Two limits bound that. Each replica applies them by itself, and neither covers
+turns started over `POST /a2a` or the apiserver.
+
+**`CHAT_MAX_RUNNING_TURNS`** counts one user's running turns. The default of 10
+is well above normal use: a person reads one answer at a time, perhaps with a
+few chats open. `CHAT_RATE_LIMIT` bounds how fast turns start, and this bounds
+how many overlap.
+
+**`CHAT_MAX_BUFFERED_BYTES`** covers the frames of every turn on the replica.
+The default of 64 MiB is a quarter of the memory limit in `config/base`, and
+well above what normal use fills in five minutes. When it is reached, frames
+are dropped in this order:
+
+1. The turns that finished first lose all their frames. A reconnect to one gets
+   its answer from the task store, but not its plan card or choice buttons,
+   just as on another replica. If the end of a turn couldn't be stored, its last
+   frames stay.
+2. If that isn't enough, the running turns that started first are cut to their
+   last 32 frames. The turn keeps running. A client that is keeping up misses
+   nothing. One that is behind gets nothing more until the turn ends, then the
+   `done` frame with the whole answer.
+
+The last frames of running turns are always kept, so they alone can pass the
+limit. `assistant_chat_turns_running` and
+`assistant_chat_frames_buffered_bytes` show how close a replica is.
 
 ## Capability source
 

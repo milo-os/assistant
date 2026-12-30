@@ -82,6 +82,9 @@ const (
 
 	DefaultChatRateLimit       = 300
 	DefaultChatRateLimitWindow = time.Minute
+
+	DefaultChatMaxRunningTurns  = 10
+	DefaultChatMaxBufferedBytes = 64 << 20
 )
 
 // AuthConfig holds the authentication and authorization settings.
@@ -161,6 +164,17 @@ type UsageConfig struct {
 type ChatRateLimitConfig struct {
 	Limit  int
 	Window time.Duration
+}
+
+// ChatTurnsConfig limits the portal chat turns of one replica. Zero turns a
+// limit off.
+type ChatTurnsConfig struct {
+	// MaxRunningPerUser is how many turns one user may have running at once
+	// (CHAT_MAX_RUNNING_TURNS).
+	MaxRunningPerUser int
+	// MaxBufferedBytes is how much memory the frames kept for reconnects may
+	// take (CHAT_MAX_BUFFERED_BYTES).
+	MaxBufferedBytes int64
 }
 
 // Config is the fully-parsed service configuration.
@@ -275,6 +289,7 @@ type Config struct {
 	Usage UsageConfig
 
 	ChatRateLimit ChatRateLimitConfig
+	ChatTurns     ChatTurnsConfig
 
 	// Warnings are non-fatal configuration notes for the caller to log — a
 	// deprecated shape that still works today and will not tomorrow. They are
@@ -464,6 +479,23 @@ func Load(getenv func(string) string) (*Config, error) {
 			chatRateLimitWindow = d
 		}
 	}
+	chatTurns := ChatTurnsConfig{MaxRunningPerUser: DefaultChatMaxRunningTurns, MaxBufferedBytes: DefaultChatMaxBufferedBytes}
+	if raw := env("CHAT_MAX_RUNNING_TURNS"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			errs = append(errs, FieldError{"CHAT_MAX_RUNNING_TURNS", fmt.Sprintf("must be a whole number, 0 to disable, got %q", raw)})
+		} else {
+			chatTurns.MaxRunningPerUser = n
+		}
+	}
+	if raw := env("CHAT_MAX_BUFFERED_BYTES"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			errs = append(errs, FieldError{"CHAT_MAX_BUFFERED_BYTES", fmt.Sprintf("must be a whole number of bytes, 0 to disable, got %q", raw)})
+		} else {
+			chatTurns.MaxBufferedBytes = n
+		}
+	}
 
 	// ── Production-posture invariants ─────────────────────────
 	// Refuse to boot on a configuration that silently forwards a credential over
@@ -537,6 +569,7 @@ func Load(getenv func(string) string) (*Config, error) {
 			Limit:  chatRateLimit,
 			Window: chatRateLimitWindow,
 		},
+		ChatTurns: chatTurns,
 	}, nil
 }
 

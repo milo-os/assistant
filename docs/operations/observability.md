@@ -123,7 +123,7 @@ it) — the same dependency-injection convention already used for
 instance so metrics always record, just unshared with the HTTP endpoint in
 that case.
 
-The six metrics, what records them, and where:
+The metrics, what records them, and where:
 
 | Metric | Type | Labels | Recorded in |
 |---|---|---|---|
@@ -133,6 +133,8 @@ The six metrics, what records them, and where:
 | `assistant_history_compaction_total` | counter | `outcome` (success/failed_open) | `Conversation.maybeCompact`, at the same summarize/`Compact` fail-open branches described in `docs/conversation-summarization-design.md` |
 | `assistant_gap_report_total` | counter | `outcome` (success/error) | `reportCapabilityGapTool.Execute` in `internal/capability/gapreport.go` |
 | `assistant_chat_rate_limited_total` | counter | `route` (chat/a2a) | `ratelimit.Limiter.Allow` in `internal/ratelimit`, when a caller is over `CHAT_RATE_LIMIT` |
+| `assistant_chat_turns_running` | gauge | none | `ChatTurns` in `internal/server/chat_turns.go`, when a portal chat turn starts or ends |
+| `assistant_chat_frames_buffered_bytes` | gauge | none | `ChatTurns` in `internal/server/chat_turns.go`, whenever frames are kept or dropped; its limit is `CHAT_MAX_BUFFERED_BYTES` |
 
 For what these look like on a dashboard, the exact alert thresholds, and how
 the consumption pipeline (Victoria Metrics, Tempo, Grafana, the OTel
