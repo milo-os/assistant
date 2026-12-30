@@ -147,11 +147,6 @@ func chatStreamHandler(runner assistanta2a.AgentRunner, turns *ChatTurns, store 
 			},
 		})
 
-		// Heartbeat through the silent stretches of a turn (model thinking,
-		// slow tool calls) so an idle-closing proxy in front of us — the
-		// portal's, today — doesn't cut the stream. See package sse.
-		stopKeepAlive := out.KeepAlive(chatStreamKeepAlive)
-		defer stopKeepAlive()
 		streamTurn(ctx, turns.closing, out, turn, 0)
 	}
 }

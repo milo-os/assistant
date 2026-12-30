@@ -320,10 +320,20 @@ func encodeFrame(frame map[string]any) []byte {
 // streamTurn writes t's frames from index after on to out until the turn
 // ends, the client goes away (a write fails or ctx ends), or the server
 // starts shutting down (closing). It never affects the turn itself.
+//
+// It heartbeats through the silent stretches of a turn (model thinking, slow
+// tool calls) so an idle-closing proxy in front of us — the portal's, today —
+// doesn't cut the stream (see package sse), and stops before the done frame,
+// which is always the last thing sent.
 func streamTurn(ctx context.Context, closing <-chan struct{}, out *sse.Writer, t *chatTurn, after int) {
+	stopKeepAlive := out.KeepAlive(chatStreamKeepAlive)
+	defer stopKeepAlive()
 	i := after
 	for {
 		frames, done, changed := t.since(i)
+		if done {
+			stopKeepAlive()
+		}
 		for _, f := range frames {
 			if err := out.Data(f); err != nil {
 				return
@@ -572,8 +582,6 @@ func chatResumeHandler(turns *ChatTurns, store a2astore.Store, authenticator aut
 		if !ok {
 			return
 		}
-		stop := out.KeepAlive(chatStreamKeepAlive)
-		defer stop()
 		if local != nil {
 			streamTurn(r.Context(), turns.closing, out, local, after)
 			return
@@ -583,10 +591,12 @@ func chatResumeHandler(turns *ChatTurns, store a2astore.Store, authenticator aut
 }
 
 // waitStoredTurn serves a reconnect from the task store: the turn frame, then
-// the done frame once the task ends.
+// the done frame once the task ends. It heartbeats like [streamTurn].
 func waitStoredTurn(ctx context.Context, closing <-chan struct{}, out *sse.Writer, store a2astore.Store, stored *a2astore.StoredTask,
 	every, staleAfter time.Duration, logger *slog.Logger,
 ) {
+	stopKeepAlive := out.KeepAlive(chatStreamKeepAlive)
+	defer stopKeepAlive()
 	task := stored.Task
 	if err := out.Data(encodeFrame(map[string]any{"type": "turn", "taskId": string(task.ID), "contextId": task.ContextID})); err != nil {
 		return
@@ -595,6 +605,7 @@ func waitStoredTurn(ctx context.Context, closing <-chan struct{}, out *sse.Write
 	defer tick.Stop()
 	for {
 		if frame := storedTurnEnd(task, staleAfter); frame != nil {
+			stopKeepAlive()
 			_ = out.Data(encodeFrame(frame))
 			return
 		}
