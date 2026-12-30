@@ -58,7 +58,8 @@ A2A v1.0 method names are **PascalCase** (a2a-go binding):
 - **`GetTask`** — `{ id, historyLength? }` → the stored task.
 - **`CancelTask`** — `{ id }` → cancels a non-terminal task; a terminal
   task returns error `-32002` (TaskNotCancelable); an unknown id returns
-  `-32001` (TaskNotFound).
+  `-32001` (TaskNotFound). A portal turn has
+  [its own cancel](#reconnecting-to-a-turn-and-canceling-it).
 - **`GetExtendedAgentCard`** — `{ tenant }` → the authenticated card for
   one project: the public card plus one skill per provider service that
   project's capability documents entitle it to (service name, allow-listed
@@ -187,8 +188,8 @@ is recorded in the task store. To pick it back up, `GET .../turns/{taskId}`.
 That returns what was said, so it takes `get` on `conversations/messages` as
 well as `create` on `conversations`: a caller who can only start turns can't
 reconnect, and gets a `403` whether or not the turn exists. `GetTask` on a
-portal turn's task needs the same two permissions, and an A2A message can't
-continue one.
+portal turn's task needs the same two permissions. An A2A message can't
+continue a portal turn, and `CancelTask` can't stop one: both are a `403`.
 
 - On the replica that ran it, the reconnect replays the stream from the first
   frame, or from frame index `after` (the number of frames already received,

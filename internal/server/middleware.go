@@ -196,12 +196,19 @@ func (m *authMiddleware) authorize(ctx context.Context, principal auth.Principal
 		if err := m.checkTaskAccess(ctx, principal, stored.Task, m.authorizer.AuthorizeProject); err != nil {
 			return err
 		}
+		if !isPortalTurn(stored.Task) {
+			return nil
+		}
+		if peek.Method == methodCancelTask {
+			// a2a-go isn't running the turn, so it would only mark the task
+			// canceled. The turn would keep going while every other replica
+			// took it for ended: a reconnect would report it canceled, and its
+			// real cancel would be a 409.
+			return auth.Unauthorized("A portal turn can't be canceled over A2A")
+		}
 		// A portal turn's task holds its answer, which its own reconnect
 		// endpoint gives only to a caller who may read messages.
-		if peek.Method == methodGetTask && isPortalTurn(stored.Task) {
-			return m.checkTaskAccess(ctx, principal, stored.Task, m.authorizer.AuthorizeConversationRead)
-		}
-		return nil
+		return m.checkTaskAccess(ctx, principal, stored.Task, m.authorizer.AuthorizeConversationRead)
 
 	case methodGetExtendedAgentCard:
 		project := tenantFromExtendedCardParams(peek.Params)

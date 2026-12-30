@@ -151,6 +151,7 @@ func TestChatTurn_OnPostgres(t *testing.T) {
 		{"done frame carries reason", TestChatTurn_DoneFrameCarriesReason},
 		{"scoped", TestChatTurn_ResumeAndCancelAreScoped},
 		{"answer needs read permission", TestChatTurn_AnswerNeedsReadPermission},
+		{"a2a cancel is refused", TestChatTurn_A2ACancelIsRefused},
 	} {
 		t.Run(tc.name, tc.fn)
 	}
@@ -495,6 +496,88 @@ func TestChatTurn_AnswerNeedsReadPermission(t *testing.T) {
 	cancel.Body.Close()
 	if cancel.StatusCode != http.StatusConflict {
 		t.Errorf("cancel without read permission: status = %d, want the 409 of an ended turn", cancel.StatusCode)
+	}
+}
+
+// CancelTask over A2A can't stop a portal turn, so it is refused on either
+// replica and leaves the turn as it was. A reconnect to either one follows it
+// to its real end, and its own cancel still stops it from the replica that
+// doesn't run it. The end that is recorded stays.
+func TestChatTurn_A2ACancelIsRefused(t *testing.T) {
+	shortTurnTimers(t)
+	for _, tc := range []struct {
+		name  string
+		stop  bool // by the turn's own cancel, or else it runs to its end
+		state a2a.TaskState
+		done  chatFrame
+	}{
+		{"then it finishes", false, a2a.TaskStateCompleted, chatFrame{Type: "done", State: "completed", Text: "first second"}},
+		{"then it is stopped", true, a2a.TaskStateCanceled, chatFrame{Type: "done", State: "canceled"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestTaskStore(t)
+			runner := newGatedRunner()
+			a := newTurnServer(t, runner, store)
+			b := newTurnServer(t, nil, store)
+			replicas := map[string]*httptest.Server{"replica running it": a.srv, "another replica": b.srv}
+
+			res := postChatStream(t, a.srv, goodToken, "c1", project, map[string]any{"text": "hi"})
+			taskID := readFramesUntil(t, res, "text_delta")[0].TaskID
+			stored := func() *a2astore.StoredTask {
+				t.Helper()
+				got, err := store.Get(context.Background(), a2a.TaskID(taskID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			refused := func() {
+				t.Helper()
+				before := stored()
+				for name, srv := range replicas {
+					res := rpc(t, srv, goodToken, "CancelTask", map[string]any{"id": taskID}, "x")
+					res.Body.Close()
+					if res.StatusCode != http.StatusForbidden {
+						t.Errorf("CancelTask, %s: status = %d, want 403", name, res.StatusCode)
+					}
+				}
+				if after := stored(); after.Version != before.Version || after.Task.Status.State != before.Task.Status.State {
+					t.Errorf("CancelTask changed the task from %s to %s", before.Task.Status.State, after.Task.Status.State)
+				}
+			}
+			refused()
+
+			reconnects := map[string]*http.Response{}
+			for name, srv := range replicas {
+				reconnects[name] = turnRequest(t, http.MethodGet, srv, goodToken, "c1", taskID, "", nil)
+			}
+			if tc.stop {
+				cancel := turnRequest(t, http.MethodPost, b.srv, goodToken, "c1", taskID, "/cancel", nil)
+				cancel.Body.Close()
+				if cancel.StatusCode != http.StatusAccepted {
+					t.Errorf("the turn's own cancel: status = %d, want 202", cancel.StatusCode)
+					close(runner.release) // or nothing would end the turn
+				}
+			} else {
+				close(runner.release)
+			}
+			for name, res := range reconnects {
+				frames := readChatFrames(t, res)
+				if last := frames[len(frames)-1]; last.Type != tc.done.Type || last.State != tc.done.State || last.Text != tc.done.Text {
+					t.Errorf("reconnect, %s: ended on %+v, want %+v", name, last, tc.done)
+				}
+			}
+			if r := runner.waitEnded(t); (r.State == assistanta2a.RunCanceled) != tc.stop {
+				t.Errorf("the run ended %s", r.State)
+			}
+
+			// Nothing is left running that could write to the task again.
+			a.turns.Drain(context.Background())
+			if got := stored().Task.Status.State; got != tc.state {
+				t.Errorf("the task ended %s, want %s", got, tc.state)
+			}
+			refused()
+		})
 	}
 }
 
