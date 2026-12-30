@@ -182,8 +182,8 @@ anyone agreed to it. There are two ways to approve:
   `Approve plan <approval code>`, such as `Approve plan plan-0123456789abcdef`.
   The model gets the code from `resources_plan` and tells the person what to
   reply. When that message arrives, the model plans the same change again and
-  applies it. Any other reply, a plain "yes" included, approves nothing. No
-  `plan_result` frame is sent.
+  applies it. The plan token works in place of the code. Any other reply, a
+  plain "yes" included, approves nothing. No `plan_result` frame is sent.
 
 Nothing in `approvePlan` is trusted. `resources_apply` works out what the
 token must cover from the manifests, their order, the project and the current
