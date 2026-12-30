@@ -177,6 +177,10 @@ step limit) or `internal`. Nothing emits the first three on a `done` frame
 yet. A caller who is signed out, or asks for a project they cannot use, gets
 a `401` or `403` before the stream starts.
 
+A turn that can't be recorded in the task store doesn't run: it ends at once
+with `internal`, and the message isn't saved to history. The person can send it
+again.
+
 A missing `text` or `projectId`, or a malformed `approvePlan` (no token, a
 token over 4096 bytes, no manifests, or more than 20), is a `400`.
 

@@ -19,6 +19,7 @@ import (
 	assistanta2a "github.com/milo-os/assistant/internal/a2a"
 	"github.com/milo-os/assistant/internal/auth"
 	"github.com/milo-os/assistant/internal/sse"
+	"github.com/milo-os/assistant/internal/taskstore"
 )
 
 // A portal chat turn outlives the HTTP request that started it. The request
@@ -59,12 +60,9 @@ var (
 	// chatResumePollInterval is how often a reconnect served from the task
 	// store checks whether the turn has ended.
 	chatResumePollInterval = time.Second
-	// chatTurnStaleAfter is how long after its last status update a turn
-	// still marked working is given up as lost: the replica running it died
-	// or was shut down before it could record the end. It must stay well past
-	// the longest a turn may run: the agent's turn deadline plus compaction,
-	// neither of which the service lets anyone configure.
-	chatTurnStaleAfter = 10 * time.Minute
+	// chatTurnStaleAfter is when a turn still marked working is given up as
+	// lost. The check for a running turn uses the same value.
+	chatTurnStaleAfter = taskstore.StaleAfter
 	// chatDrainCancelWait bounds how long [ChatTurns.Drain] waits for the
 	// turns it canceled to record their end once the grace period is gone.
 	chatDrainCancelWait = 5 * time.Second
@@ -73,6 +71,10 @@ var (
 // errTurnLost is the error a reconnect reports for a turn whose replica
 // stopped before recording how it ended.
 const errTurnLost = "the turn stopped before it finished"
+
+// errTurnNotRecorded is the error of a turn that was not run because the task
+// store could not record it.
+const errTurnNotRecorded = "The assistant couldn't start this reply. Please try again."
 
 // ChatTurns tracks the chat turns this process is running, and the recently
 // finished ones still kept for replay. Boot creates one, hands it to [New]
@@ -211,7 +213,8 @@ type chatTurnStart struct {
 // start records the turn in the task store, then runs it on a context
 // detached from ctx's cancellation (its values, such as the caller's bearer
 // token and trace, carry over). The returned turn's first frame names the
-// task, so a client can reconnect to it or cancel it.
+// task, so a client can reconnect to it or cancel it. A turn that can't be
+// recorded fails without running the agent.
 func (c *ChatTurns) start(ctx context.Context, s chatTurnStart) *chatTurn {
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	t := &chatTurn{
@@ -220,7 +223,8 @@ func (c *ChatTurns) start(ctx context.Context, s chatTurnStart) *chatTurn {
 	}
 	t.append(encodeFrame(map[string]any{"type": "turn", "taskId": t.id, "contextId": t.contextID}), false)
 
-	recorded := createChatTask(runCtx, s.store, t, s.logger)
+	recordErr := createChatTask(runCtx, s.store, t)
+	recorded := s.store != nil && recordErr == nil
 
 	c.mu.Lock()
 	c.turns[t.id] = t
@@ -234,7 +238,15 @@ func (c *ChatTurns) start(ctx context.Context, s chatTurnStart) *chatTurn {
 			go watchForCancel(runCtx, s.store, t, c.cancelPoll, s.logger)
 		}
 
-		result := runChatTurn(runCtx, s, t)
+		var result assistanta2a.RunResult
+		if recordErr == nil {
+			result = runChatTurn(runCtx, s, t)
+		} else {
+			// Other replicas couldn't see this turn running, and would take a
+			// "yes" sent meanwhile as an answer to the reply before it.
+			s.logger.Error("http.chatstream.task_create_failed", "taskId", t.id, "error", recordErr.Error())
+			result = assistanta2a.RunResult{State: assistanta2a.RunFailed, Error: errTurnNotRecorded, Reason: "internal"}
+		}
 		done := doneFrame(result)
 		t.end(done["state"].(string))
 		if result.State == assistanta2a.RunFailed {
@@ -355,9 +367,11 @@ func streamTurn(ctx context.Context, closing <-chan struct{}, out *sse.Writer, t
 
 // ── task store record ──
 
-func createChatTask(ctx context.Context, store a2astore.Store, t *chatTurn, logger *slog.Logger) bool {
+// createChatTask records t as running. With no store there is nothing to
+// record it in, and that is not an error.
+func createChatTask(ctx context.Context, store a2astore.Store, t *chatTurn) error {
 	if store == nil {
-		return false
+		return nil
 	}
 	now := time.Now().UTC()
 	task := &a2a.Task{
@@ -368,13 +382,8 @@ func createChatTask(ctx context.Context, store a2astore.Store, t *chatTurn, logg
 	}
 	ctx, cancel := context.WithTimeout(ctx, chatTaskRecordTimeout)
 	defer cancel()
-	if _, err := store.Create(ctx, task); err != nil {
-		// The turn still runs and streams, and a reconnect to this replica
-		// still replays it; only another replica cannot find it.
-		logger.Warn("http.chatstream.task_create_failed", "taskId", t.id, "error", err.Error())
-		return false
-	}
-	return true
+	_, err := store.Create(ctx, task)
+	return err
 }
 
 // updateChatTask reads the task, applies edit, and writes it back, retrying
