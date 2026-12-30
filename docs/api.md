@@ -154,8 +154,9 @@ Each SSE frame is one JSON object on a `data:` line:
 | `plan_result` | `id`, `ok`, `applied[]`, `error` | How applying a plan went |
 | `done` | `state` (`completed`, `failed` or `canceled`), `text`, `error` | Always last. `text` is the answer's text, on `completed` only; `error` comes on `failed` only |
 
-`icon`, `namespace`, `summary`, `diff` and a `plan_result`'s `error` are left
-out when empty.
+An option's `icon`, a resource's `namespace`, `summary` and `diff`, and a
+`plan_result`'s `error` are left out when empty. So is `text` on `done`, as when
+a turn ends on a question or a plan with nothing written around it.
 
 `options` and `plan` are only sent on the `home-first-run` surface, whose
 client draws buttons and cards. There, the chosen option's `label` is sent
@@ -180,8 +181,9 @@ anyone agreed to it. There are two ways to approve:
 - **In words, where no card is drawn.** The whole message must be exactly
   `Approve plan <approval code>`, such as `Approve plan plan-0123456789abcdef`.
   The model gets the code from `resources_plan` and tells the person what to
-  reply. A plain "yes" approves nothing. The model then plans the same change
-  again and applies it. No `plan_result` frame is sent.
+  reply. When that message arrives, the model plans the same change again and
+  applies it. Any other reply, a plain "yes" included, approves nothing. No
+  `plan_result` frame is sent.
 
 Nothing in `approvePlan` is trusted. `resources_apply` works out what the
 token must cover from the manifests, their order, the project and the current
@@ -196,8 +198,12 @@ the same manifests is refused, and changing any field gives a new code. If the
 change never left the assistant, the approval is given back and the person can
 approve the same plan again.
 
-Approvals are recorded in the `CONVERSATION_STORE_URL` database. Without one,
-the assistant can plan but not apply.
+Two settings in [configuration.md](configuration.md) carry this.
+`CONVERSATION_STORE_URL` is the database that records approvals: without it the
+assistant can plan but not apply. `PLAN_TOKEN_KEY` signs tokens and codes, and
+every replica must share it. Without it each process makes its own key, so a
+token or code from another replica, or from before a restart, is refused, and
+the same plan can get a new code.
 
 ## Consumers — the `patch` CLI
 
