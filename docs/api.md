@@ -38,6 +38,7 @@ curl -s localhost:7820/a2a \
 | `GET` | `/healthz` | none | `{"status":"ok"}` |
 | `GET` | `/.well-known/agent-card.json` | none | A2A v1.0 agent card — generic, no project detail (also at `/.well-known/agent.json`) |
 | `POST` | `/a2a` | bearer | JSON-RPC 2.0 endpoint |
+| `POST` | `/chat/conversations/{contextId}/sendmessage?projectId=` | bearer | One turn as a flat SSE stream; what the portal's assistant plugin uses |
 
 ### JSON-RPC methods (`POST /a2a`)
 
@@ -120,6 +121,89 @@ Deviations (intentional, documented):
 - **Project** comes from `message.metadata.projectName`. The task runs
   against that project and all usage is subject-scoped to
   `projects/<projectName>`.
+
+### Chat stream (`POST /chat/conversations/{contextId}/sendmessage`)
+
+The same runner as `/a2a`, for a client that wants flat events instead of
+JSON-RPC framing. The project is the `projectId` query parameter, checked
+against the caller's token.
+
+Request body:
+
+```jsonc
+{
+  "text": "deploy nginx",
+  "mentions": [{ "kind": "Workload", "name": "api", "apiGroup": "compute.datumapis.com" }],
+  // Where the conversation is happening. Only home-first-run is known.
+  "surface": { "name": "home-first-run", "network": "default" },
+  // Set only when the person clicks Approve on a plan card: the card's
+  // token and manifests, unchanged. See "Approving a plan" below.
+  "approvePlan": { "token": "...", "manifests": ["apiVersion: ..."] }
+}
+```
+
+Each SSE frame is one JSON object on a `data:` line:
+
+| `type` | Fields | When |
+| --- | --- | --- |
+| `text_delta` | `text` | A chunk of the answer |
+| `tool_start` | `id`, `name`, `summary` | The model called a tool |
+| `tool_finish` | `id`, `name`, `ok`, `elapsedMs` | That call finished |
+| `options` | `id`, `question`, `options[]` (`id`, `label`, `icon`) | A pick-one question; the turn ends on it |
+| `plan` | `id`, `token`, `expiresAt`, `resources[]` (`kind`, `name`, `namespace`, `action`, `summary`, `diff`, `manifest`) | A plan the person can approve; the turn ends on it |
+| `plan_result` | `id`, `ok`, `applied[]`, `error` | How applying a plan went |
+| `done` | `state` (`completed`, `failed` or `canceled`), `text`, `error` | Always last. `text` is the answer's text, on `completed` only; `error` comes on `failed` only |
+
+An option's `icon`, a resource's `namespace`, `summary` and `diff`, and a
+`plan_result`'s `error` are left out when empty. So is `text` on `done`, as when
+a turn ends on a question or a plan with nothing written around it.
+
+`options` and `plan` are only sent on the `home-first-run` surface, whose
+client draws buttons and cards. There, the chosen option's `label` is sent
+back as the next message's `text`. Everywhere else the model asks questions
+and shows plans in its answer, and the person approves a plan in words (see
+[Approving a plan](#approving-a-plan)).
+
+A missing `text` or `projectId`, or a malformed `approvePlan` (no token, a
+token over 4096 bytes, no manifests, or more than 20), is a `400`.
+
+#### Approving a plan
+
+`resources_apply` changes something only when the person's current message
+approves that exact plan. A plan token shows which plan is meant, never that
+anyone agreed to it. There are two ways to approve:
+
+- **On a plan card.** The client sends the next message with `approvePlan` set
+  to the `plan` frame's `token` and each resource's `manifest`, in order. It
+  still needs a `text`. The server calls `resources_apply` with exactly those
+  before the model runs, sends a `plan_result` frame, and the model then tells
+  the person what happened.
+- **In words, where no card is drawn.** The whole message must be exactly
+  `Approve plan <approval code>`, such as `Approve plan plan-0123456789abcdef`.
+  The model gets the code from `resources_plan` and tells the person what to
+  reply. When that message arrives, the model plans the same change again and
+  applies it. The plan token works in place of the code. Any other reply, a
+  plain "yes" included, approves nothing. No `plan_result` frame is sent.
+
+Nothing in `approvePlan` is trusted. `resources_apply` works out what the
+token must cover from the manifests, their order, the project and the current
+version of each resource the plan replaces. If anything differs, it changes
+nothing. A token is good for 15 minutes.
+
+Each approval works once. The server records it by project and approval code
+and refuses that code for 30 days, however the plan was approved. Planning the
+same manifests again gives the same code unless a resource they replace has
+changed since. So creating a resource, deleting it and creating it again from
+the same manifests is refused, and changing any field gives a new code. If the
+change never left the assistant, the approval is given back and the person can
+approve the same plan again.
+
+Two settings in [configuration.md](configuration.md) carry this.
+`CONVERSATION_STORE_URL` is the database that records approvals: without it the
+assistant can plan but not apply. `PLAN_TOKEN_KEY` signs tokens and codes, and
+every replica must share it. Without it each process makes its own key, so a
+token or code from another replica, or from before a restart, is refused, and
+the same plan can get a new code.
 
 ## Consumers — the `patch` CLI
 
