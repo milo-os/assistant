@@ -137,7 +137,7 @@ Request body:
   // Where the conversation is happening. Only home-first-run is known.
   "surface": { "name": "home-first-run", "network": "default" },
   // Set only when the person clicks Approve on a plan card: the card's
-  // token and manifests, unchanged. See "Plan cards" below.
+  // token and manifests, unchanged. See "Approving a plan" below.
   "approvePlan": { "token": "...", "manifests": ["apiVersion: ..."] }
 }
 ```
@@ -152,28 +152,52 @@ Each SSE frame is one JSON object on a `data:` line:
 | `options` | `id`, `question`, `options[]` (`id`, `label`, `icon`) | A pick-one question; the turn ends on it |
 | `plan` | `id`, `token`, `expiresAt`, `resources[]` (`kind`, `name`, `namespace`, `action`, `summary`, `diff`, `manifest`) | A plan the person can approve; the turn ends on it |
 | `plan_result` | `id`, `ok`, `applied[]`, `error` | How applying a plan went |
-| `done` | `state`, `text`, `error` | Always last |
+| `done` | `state` (`completed`, `failed` or `canceled`), `text`, `error` | Always last. `text` is the answer's text, on `completed` only; `error` comes on `failed` only |
+
+`icon`, `namespace`, `summary`, `diff` and a `plan_result`'s `error` are left
+out when empty.
 
 `options` and `plan` are only sent on the `home-first-run` surface, whose
-client draws buttons and cards. Elsewhere the model asks and shows plans in
-prose, as before. The chosen option's `label` is sent back as the next
-message's `text`.
+client draws buttons and cards. There, the chosen option's `label` is sent
+back as the next message's `text`. Everywhere else the model asks questions
+and shows plans in its answer, and the person approves a plan in words (see
+[Approving a plan](#approving-a-plan)).
 
-#### Plan cards
+A missing `text` or `projectId`, or a malformed `approvePlan` (no token, a
+token over 4096 bytes, no manifests, or more than 20), is a `400`.
 
-A turn that sends a `plan` frame ends there. To approve, the client sends
-the next message with `approvePlan` set to the frame's `token` and the
-`manifest` of each resource, in order. The server then calls
-`resources_apply` with exactly those, before the model runs, and sends a
-`plan_result` frame with the outcome. The model then gets one step to
-report it.
+#### Approving a plan
 
-Nothing in `approvePlan` is trusted. `resources_apply` re-derives the
-token from the manifests and refuses a mismatch, so an edited manifest
-changes nothing. A plan that was already applied no longer matches the
-resource versions it would replace, so a second approval is refused too.
-A malformed `approvePlan` (no token, no manifests, or more than 20) is a
-400.
+`resources_apply` changes something only when the person's current message
+approves that exact plan. A plan token shows which plan is meant, never that
+anyone agreed to it. There are two ways to approve:
+
+- **On a plan card.** The client sends the next message with `approvePlan` set
+  to the `plan` frame's `token` and each resource's `manifest`, in order. It
+  still needs a `text`. The server calls `resources_apply` with exactly those
+  before the model runs, sends a `plan_result` frame, and the model then tells
+  the person what happened.
+- **In words, where no card is drawn.** The whole message must be exactly
+  `Approve plan <approval code>`, such as `Approve plan plan-0123456789abcdef`.
+  The model gets the code from `resources_plan` and tells the person what to
+  reply. A plain "yes" approves nothing. The model then plans the same change
+  again and applies it. No `plan_result` frame is sent.
+
+Nothing in `approvePlan` is trusted. `resources_apply` works out what the
+token must cover from the manifests, their order, the project and the current
+version of each resource the plan replaces. If anything differs, it changes
+nothing. A token is good for 15 minutes.
+
+Each approval works once. The server records it by project and approval code
+and refuses that code for 30 days, however the plan was approved. Planning the
+same manifests again gives the same code unless a resource they replace has
+changed since. So creating a resource, deleting it and creating it again from
+the same manifests is refused, and changing any field gives a new code. If the
+change never left the assistant, the approval is given back and the person can
+approve the same plan again.
+
+Approvals are recorded in the `CONVERSATION_STORE_URL` database. Without one,
+the assistant can plan but not apply.
 
 ## Consumers — the `patch` CLI
 
