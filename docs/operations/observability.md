@@ -61,6 +61,15 @@ because it can repeat the prompt or a credential. To read it, look up
 `agentcore/provider_failure.go`. A new value logs as `other` until it is added
 there.
 
+### Panics in a turn
+
+`agent.run.panic` (error) is logged when a tool, a model client or the agent
+loop panics, and `http.chatstream.panic` (error) when the code around the loop
+does. Either way only that turn fails: its `done` frame says `internal`. Both
+carry the panic value, which the chat never shows, and the `stack`. Work a tool
+starts on a goroutine of its own is not covered, and a panic there still stops
+the process.
+
 ## Tracing
 
 OpenTelemetry, wired in `internal/tracing` (`tracing.Setup`, called from both

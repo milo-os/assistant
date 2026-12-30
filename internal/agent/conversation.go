@@ -683,6 +683,7 @@ func (c *Conversation) compactNow(ctx context.Context, params Params, window his
 	c.meterSummary(ctx, params, used)
 	if err != nil {
 		c.logModelFailure(params, err, false)
+		c.logPanic(params, err)
 		c.logger.Warn("agent.history.summarize_failed",
 			"projectName", params.ProjectName, "contextId", params.ContextID, "error", err.Error())
 		c.deps.Metrics.RecordCompaction("failed_open")
@@ -1044,6 +1045,7 @@ func (s *Stream) Recv() (Event, error) {
 			}
 			if part.Err != nil {
 				s.errMsg = part.Err.Error()
+				s.conv.logPanic(s.params, part.Err)
 			}
 		default:
 			// step-finish is internal to the run.
