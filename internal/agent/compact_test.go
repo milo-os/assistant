@@ -546,7 +546,7 @@ func TestSummarizeIsMeteredAndAttributed(t *testing.T) {
 		got[e.Type] = e.Data.Value
 	}
 	wantMeters := map[string]string{
-		usage.MeterInputTokens:     "120",
+		usage.MeterInputTokens:     "113", // 120 less the 7 read from the cache
 		usage.MeterOutputTokens:    "30",
 		usage.MeterCacheReadTokens: "7",
 	}

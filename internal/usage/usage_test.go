@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -411,5 +412,47 @@ func TestEmitter_BatchCap(t *testing.T) {
 	want := []int{100, 100, 50}
 	if len(batchSizes) != 3 || batchSizes[0] != want[0] || batchSizes[1] != want[1] || batchSizes[2] != want[2] {
 		t.Errorf("batch sizes = %v, want %v", batchSizes, want)
+	}
+}
+
+// Each prompt token belongs on one meter: a cached read is billed as a cached
+// read and not as input too.
+func TestBuildUsageEvents_InputMeterLeavesOutCachedReads(t *testing.T) {
+	cases := map[string]struct {
+		tokens UsageTokens
+		want   map[string]string
+	}{
+		"nothing cached": {
+			UsageTokens{InputTokens: 100, OutputTokens: 5},
+			map[string]string{MeterInputTokens: "100", MeterOutputTokens: "5", MeterMessages: "1"},
+		},
+		"part cached": {
+			UsageTokens{InputTokens: 100, OutputTokens: 5, CachedInputTokens: 60, CacheCreationInputTokens: 30},
+			map[string]string{MeterInputTokens: "40", MeterOutputTokens: "5", MeterCacheReadTokens: "60", MeterCacheWriteTokens: "30", MeterMessages: "1"},
+		},
+		"all cached": {
+			UsageTokens{InputTokens: 100, CachedInputTokens: 100},
+			map[string]string{MeterCacheReadTokens: "100", MeterMessages: "1"},
+		},
+		"more cached than input": {
+			UsageTokens{InputTokens: 10, CachedInputTokens: 60},
+			map[string]string{MeterCacheReadTokens: "60", MeterMessages: "1"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := map[string]string{}
+			for _, e := range BuildUsageEvents(BuildUsageInput{
+				ProjectName: "p", ConversationID: "c", Model: "m", Tokens: tc.tokens, NowMillis: fixedNow,
+			}) {
+				if _, dup := got[e.MeterName]; dup {
+					t.Errorf("two events on %s", e.MeterName)
+				}
+				got[e.MeterName] = e.Value
+			}
+			if !maps.Equal(got, tc.want) {
+				t.Errorf("events = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

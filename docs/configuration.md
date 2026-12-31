@@ -29,8 +29,10 @@ Environment variables, model backends, and the authentication/authorization seam
 | `MODEL_MODE` | `anthropic` if key else `mock` | `anthropic` \| `mock` \| `gateway` |
 | `ANTHROPIC_API_KEY` | — | Required when `MODEL_MODE=anthropic` |
 | `ANTHROPIC_MODEL` | `claude-sonnet-4-6` | Anthropic model id |
-| `GATEWAY_URL` | — | Required when `MODEL_MODE=gateway`; Envoy AI Gateway (OpenAI-compatible) base URL. **Must be `https://`**: this is where caller identity is forwarded for MCP traffic and where `GATEWAY_TOKEN_FILE` travels, so a plaintext URL is refused at boot |
+| `GATEWAY_URL` | — | Required when `MODEL_MODE=gateway`; Envoy AI Gateway base URL. **Must be `https://`**: this is where caller identity is forwarded for MCP traffic and where `GATEWAY_TOKEN_FILE` travels, so a plaintext URL is refused at boot |
 | `GATEWAY_MODEL` | `patch-stub-v1` | Model name the gateway routes to the upstream |
+| `GATEWAY_SCHEMA` | `openai` | API spoken to the gateway in `MODEL_MODE=gateway`: `openai` (Chat Completions) or `anthropic` (Messages). Only `anthropic` gets prompt caching from an Anthropic upstream; see [Gateway mode](#gateway-mode). Setting it under another mode is an error |
+| `GATEWAY_ANTHROPIC_PREFIX` | `/anthropic` | Path the gateway serves the Anthropic API under. Change it only if the gateway's `endpointConfig.anthropic` was changed; `/` means no prefix. Leave it out of `GATEWAY_URL`. Setting it without `GATEWAY_SCHEMA=anthropic` is an error |
 | `GATEWAY_TOKEN_FILE` | — | Path to a bearer token proving which workload is calling the gateway. Re-read per request, so a rotated token keeps working. Not a model credential — the gateway still injects that. Refused on a non-https request unless `ALLOW_INSECURE_CREDENTIAL_FORWARDING` is on |
 | `USAGE_GATEWAY_URL` | — | Usage collector base URL; unset ⇒ emission is a no-op. Must be `https://` when `USAGE_GATEWAY_API_KEY` is set |
 | `USAGE_GATEWAY_API_KEY` | — | Optional `x-api-key` for the collector. A plaintext collector is refused at boot and at emit time unless `ALLOW_INSECURE_CREDENTIAL_FORWARDING` is on |
@@ -143,13 +145,15 @@ per-step usage aggregation, and adapters). Modes:
   exists so the **full** chat path — a provider tool call over real MCP,
   the tool result folded into the final answer, usage reported — is
   provable with **no API key and no model-provider network**.
-- **`gateway`** — `agentcore/openaicompat` over the official `openai-go`,
-  routed through the **Envoy AI Gateway** (see below).
+- **`gateway`** — `agentcore/openaicompat` over the official `openai-go`, or
+  `agentcore/anthropic` when `GATEWAY_SCHEMA=anthropic`, routed through the
+  **Envoy AI Gateway** (see below).
 
 ### Gateway mode
 
 `MODEL_MODE=gateway` points the model client at the Envoy AI Gateway's
-OpenAI-compatible endpoint (`GATEWAY_URL`) with model `GATEWAY_MODEL`. It
+endpoint (`GATEWAY_URL`) with model `GATEWAY_MODEL`, speaking the API that
+`GATEWAY_SCHEMA` names. It
 exercises the production metering/policy path: token usage is counted **at
 the gateway** (`llmRequestCosts`) and upstream credentials are injected
 **by the gateway** (`BackendSecurityPolicy`).
@@ -164,6 +168,41 @@ Two properties this mode guarantees from the service side:
   and `x-datum-agent: patch`, so the gateway can meter and attribute usage
   per consumer. (These are attached only in gateway mode — the service
   never leaks project/conversation ids to the real Anthropic API.)
+
+The schema decides whether prompts are cached:
+
+| `GATEWAY_SCHEMA` | Wire | Prompt caching against Anthropic |
+| --- | --- | --- |
+| `openai` (default) | `/v1/chat/completions` | None. Anthropic serves this through its OpenAI compatibility layer, which does not cache and reports no cache tokens |
+| `anthropic` | `/anthropic/v1/messages` | Cache breakpoints after the tools, the system prompt and the latest message, so each loop step reads the previous step's prefix at the cached rate |
+
+`MODEL_MODE=anthropic` does not cache.
+
+To turn caching on:
+
+1. Add a price for the native model name, such as `claude-sonnet-5`. That name
+   replaces the current one in the `model` dimension of every usage event, so
+   without a price for it all of Patch's token usage goes unpriced.
+2. Check that the gateway routes that name to an Anthropic-schema backend. Any
+   failover set on the old name does not carry over.
+3. If the assistant sends a token (`GATEWAY_TOKEN_FILE`), set
+   `headerMutation: {remove: [authorization]}` on that backend's
+   `AIServiceBackend`. The gateway adds Anthropic's key in a separate header, so
+   otherwise it passes the assistant's own token on to Anthropic.
+4. Set `GATEWAY_SCHEMA=anthropic` and `GATEWAY_MODEL` to that name, on both the
+   assistant and the API server. Chat turns run in both, and each reads its own
+   environment.
+
+Leave `GATEWAY_URL` as it is. The client swaps its trailing `/v1` for
+`GATEWAY_ANTHROPIC_PREFIX` and `/v1/messages`.
+
+The cache is read in order: tools, system prompt, the turn's own notes, history.
+A turn that mentions different resources from the last one still reads the tools
+and system prompt from the cache, but pays to cache the history again. A turn
+with different tools reads nothing.
+
+Cached tokens have meters of their own. See
+[Metering](./architecture/metering.md#what-each-token-meter-counts).
 
 ### Transport and trust
 

@@ -3,6 +3,7 @@ package agentcore
 import (
 	"context"
 	"encoding/json"
+	"sort"
 )
 
 // Role identifies the author of a [Message] in the conversation sent to a
@@ -109,7 +110,9 @@ type Tool interface {
 type ToolSet map[string]Tool
 
 // Definitions returns the model-facing definitions of every tool in the
-// set. Order is unspecified.
+// set, sorted by name. The order is fixed because tools lead the prompt: a
+// list that reshuffled between turns would change the cached prefix and
+// defeat prompt caching for everything after it.
 func (ts ToolSet) Definitions() []ToolDefinition {
 	if len(ts) == 0 {
 		return nil
@@ -118,6 +121,7 @@ func (ts ToolSet) Definitions() []ToolDefinition {
 	for _, t := range ts {
 		defs = append(defs, t.Definition())
 	}
+	sort.Slice(defs, func(i, j int) bool { return defs[i].Name < defs[j].Name })
 	return defs
 }
 
@@ -127,6 +131,10 @@ func (ts ToolSet) Definitions() []ToolDefinition {
 type Request struct {
 	// System is the system prompt. Empty means no system prompt.
 	System string
+	// TurnNotes is system text that applies to this turn only. The model reads
+	// it straight after System. It is separate so that an adapter that caches
+	// prompts can keep it out of the cached System. Empty means none.
+	TurnNotes string
 	// Messages is the conversation so far, oldest first.
 	Messages []Message
 	// Tools are the model-facing tool definitions available this step.
@@ -137,6 +145,17 @@ type Request struct {
 	// Headers are extra HTTP headers to attach to this request (used for
 	// gateway attribution). Adapters that are not HTTP-based ignore them.
 	Headers map[string]string
+	// OneOff says no later request will repeat these messages, so an adapter
+	// that caches prompts should not pay to cache them.
+	OneOff bool
+}
+
+// SystemText is the whole system prompt as one string: System, then TurnNotes.
+func (r Request) SystemText() string {
+	if r.System == "" || r.TurnNotes == "" {
+		return r.System + r.TurnNotes
+	}
+	return r.System + "\n\n" + r.TurnNotes
 }
 
 // FinishReason explains why a model step, or the whole run, stopped.

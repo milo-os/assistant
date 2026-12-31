@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/milo-os/assistant/agentcore"
+	"github.com/openai/openai-go/v3"
 )
 
 func chunk(fields map[string]any) string {
@@ -652,5 +653,31 @@ func TestDescribesRejectionsWithoutTheProvidersWords(t *testing.T) {
 				t.Fatalf("class = %v, text = %q", me.Class, err.Error())
 			}
 		})
+	}
+}
+
+// prompt_tokens includes the tokens written to the cache. They are reported as
+// CacheWrite, so leaving them in Input would bill them twice.
+func TestMapUsageLeavesCacheWritesOutOfInput(t *testing.T) {
+	var u openai.CompletionUsage
+	if err := json.Unmarshal([]byte(`{"prompt_tokens":100,"completion_tokens":7,"total_tokens":107,
+		"prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":30}}`), &u); err != nil {
+		t.Fatal(err)
+	}
+	want := agentcore.Usage{Input: 70, Output: 7, CacheRead: 60, CacheWrite: 30}
+	if got := mapUsage(u); got != want {
+		t.Fatalf("usage = %+v, want %+v", got, want)
+	}
+}
+
+// This API gets no cache marks, so a turn's notes stay in the one system
+// message they have always been part of.
+func TestBuildParamsJoinsTurnNotesToTheSystemPrompt(t *testing.T) {
+	params := buildParams("gw", agentcore.Request{System: "sys", TurnNotes: "note"})
+	if len(params.Messages) != 1 || params.Messages[0].OfSystem == nil {
+		t.Fatalf("want one system message, got %+v", params.Messages)
+	}
+	if got := params.Messages[0].OfSystem.Content.OfString.Value; got != "sys\n\nnote" {
+		t.Errorf("system = %q", got)
 	}
 }

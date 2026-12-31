@@ -215,7 +215,7 @@ func TestCacheTokenMetering(t *testing.T) {
 		byMeter[e.MeterName] = e.Value
 	}
 	cases := map[string]string{
-		usage.MeterInputTokens:      "100",
+		usage.MeterInputTokens:      "80", // 100 less the 20 read from the cache
 		usage.MeterOutputTokens:     "30",
 		usage.MeterCacheReadTokens:  "20",
 		usage.MeterCacheWriteTokens: "15",

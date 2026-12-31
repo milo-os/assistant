@@ -25,6 +25,9 @@ type LoopOptions struct {
 	Model Model
 	// System is the system prompt applied to every step. Optional.
 	System string
+	// TurnNotes is system text for this run only; see [Request].TurnNotes.
+	// Optional.
+	TurnNotes string
 	// Messages is the initial conversation (typically a single user
 	// message). The loop appends assistant and tool messages to a copy of
 	// this slice as it iterates; the caller's slice is not mutated.
@@ -244,6 +247,7 @@ func (r *run) attemptError(err error, retrying bool) {
 func (r *run) runAttempt(messages []Message, toolDefs []ToolDefinition) (text string, toolCalls []ToolCall, usage Usage, reason FinishReason, streamed bool, err error) {
 	ms, serr := r.opts.Model.Stream(r.ctx, Request{
 		System:          r.opts.System,
+		TurnNotes:       r.opts.TurnNotes,
 		Messages:        messages,
 		Tools:           toolDefs,
 		MaxOutputTokens: r.opts.MaxOutputTokens,

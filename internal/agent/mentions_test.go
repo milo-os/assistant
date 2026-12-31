@@ -64,7 +64,11 @@ func TestMentionsReachTheModelSystemPrompt(t *testing.T) {
 	if len(model.requests) == 0 {
 		t.Fatal("model was never called")
 	}
-	system := model.requests[0].System
+	// Apart from the lasting prompt, so that it can be cached without the note.
+	if got := model.requests[0].System; got != BuildSystemPrompt("", "") {
+		t.Errorf("the mention changed the lasting system prompt:\n%s", got)
+	}
+	system := model.requests[0].SystemText()
 	if !strings.Contains(system, "workload/api-backend") {
 		t.Fatalf("system prompt carries no mention note:\n%s", system)
 	}
@@ -84,7 +88,7 @@ func TestNoMentionsLeavesTheSystemPromptUntouched(t *testing.T) {
 	stream := conv.Run(context.Background(), Params{UserText: "hi", ProjectName: "demo-project", TaskID: "t1"})
 	drainEvents(t, stream)
 
-	if got := model.requests[0].System; got != BuildSystemPrompt("", "") {
+	if got := model.requests[0].SystemText(); got != BuildSystemPrompt("", "") {
 		t.Fatalf("system prompt changed without mentions:\n%s", got)
 	}
 }

@@ -8,6 +8,8 @@ import (
 // UsageTokens carries the per-run token counts surfaced by the model adapter.
 // Any axis at or below zero is skipped (never emitted as a zero-valued event).
 type UsageTokens struct {
+	// InputTokens includes CachedInputTokens and excludes
+	// CacheCreationInputTokens, as [agentcore.Usage] defines them.
 	InputTokens              int64
 	OutputTokens             int64
 	CachedInputTokens        int64
@@ -86,7 +88,8 @@ func BuildUsageEvents(in BuildUsageInput) []Event {
 		messages = *in.Tokens.Messages
 	}
 
-	push(MeterInputTokens, in.Tokens.InputTokens)
+	// Cached reads have a meter of their own, so the input meter leaves them out.
+	push(MeterInputTokens, max(in.Tokens.InputTokens-in.Tokens.CachedInputTokens, 0))
 	push(MeterOutputTokens, in.Tokens.OutputTokens)
 	push(MeterCacheReadTokens, in.Tokens.CachedInputTokens)
 	push(MeterCacheWriteTokens, in.Tokens.CacheCreationInputTokens)

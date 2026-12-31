@@ -168,6 +168,12 @@ func TestCompactionFiresAboveThreshold(t *testing.T) {
 	if len(model.summarizeCalls()) != 1 {
 		t.Fatalf("summarize calls = %d, want exactly 1", len(model.summarizeCalls()))
 	}
+	// Later turns repeat a turn's messages, but nothing repeats the summary's.
+	for i, r := range model.requests {
+		if want := r.System == summarizeSystemPrompt; r.OneOff != want {
+			t.Errorf("request %d: OneOff = %v, want %v", i, r.OneOff, want)
+		}
+	}
 	// The stored history afterward starts with the summary turn.
 	turns, err := store.Turns(context.Background(), params.ProjectName, params.ContextID)
 	if err != nil {
