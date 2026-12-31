@@ -43,7 +43,7 @@ func ResolveModel(cfg config.ModelConfig, logger *slog.Logger) (agentcore.Model,
 		if cfg.GatewaySchema == config.GatewaySchemaAnthropic {
 			return anthropic.New(anthropic.Options{
 				ModelID:                           cfg.GatewayModel,
-				BaseURL:                           anthropicBaseURL(cfg.GatewayURL),
+				BaseURL:                           anthropicBaseURL(cfg.GatewayURL, cfg.GatewayAnthropicPrefix),
 				TokenFile:                         cfg.GatewayTokenFile,
 				CachePrompts:                      true,
 				FullToolSchemas:                   true,
@@ -66,8 +66,13 @@ func ResolveModel(cfg config.ModelConfig, logger *slog.Logger) (agentcore.Model,
 	}
 }
 
-// anthropicBaseURL drops the trailing /v1 that GATEWAY_URL carries for the
-// OpenAI client, because the Anthropic client adds /v1/messages itself.
-func anthropicBaseURL(gatewayURL string) string {
-	return strings.TrimSuffix(strings.TrimRight(gatewayURL, "/"), "/v1")
+// anthropicBaseURL turns GATEWAY_URL, which ends in /v1 for the OpenAI client,
+// into the base the Anthropic client adds /v1/messages to. The gateway serves
+// the two APIs under different prefixes and answers 404 anywhere else.
+func anthropicBaseURL(gatewayURL, prefix string) string {
+	root := strings.TrimRight(strings.TrimSuffix(strings.TrimRight(gatewayURL, "/"), "/v1"), "/")
+	if prefix = strings.Trim(prefix, "/"); prefix == "" {
+		return root
+	}
+	return root + "/" + prefix
 }

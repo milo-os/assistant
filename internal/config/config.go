@@ -55,6 +55,10 @@ const (
 	GatewaySchemaAnthropic GatewaySchema = "anthropic"
 )
 
+// DefaultGatewayAnthropicPrefix is where the Envoy AI Gateway serves the
+// Anthropic API unless its endpointConfig.anthropic says otherwise.
+const DefaultGatewayAnthropicPrefix = "/anthropic"
+
 // CapabilitySourceMode selects which [capability.Source] implementation serves
 // the assistant's capability configuration.
 //
@@ -154,6 +158,10 @@ type ModelConfig struct {
 	GatewayModel string
 	// GatewaySchema is the API spoken to the gateway (GATEWAY_SCHEMA).
 	GatewaySchema GatewaySchema
+	// GatewayAnthropicPrefix is the path the gateway serves the Anthropic API
+	// under (GATEWAY_ANTHROPIC_PREFIX): the messages route is this plus
+	// /v1/messages. "/" means no prefix. Used only by [GatewaySchemaAnthropic].
+	GatewayAnthropicPrefix string
 	// GatewayTokenFile is an optional path to a bearer token presented to the
 	// gateway (GATEWAY_TOKEN_FILE). This authenticates the SERVICE to the
 	// gateway; it is not a model credential, which the gateway still injects
@@ -451,6 +459,17 @@ func Load(getenv func(string) string) (*Config, error) {
 		errs = append(errs, FieldError{"GATEWAY_SCHEMA",
 			fmt.Sprintf(`must be "openai" or "anthropic", got %q`, raw)})
 	}
+	gatewayAnthropicPrefix := DefaultGatewayAnthropicPrefix
+	switch raw := env("GATEWAY_ANTHROPIC_PREFIX"); {
+	case raw == "":
+	case gatewaySchema != GatewaySchemaAnthropic:
+		errs = append(errs, FieldError{"GATEWAY_ANTHROPIC_PREFIX", "only applies to GATEWAY_SCHEMA=anthropic"})
+	case !strings.HasPrefix(raw, "/") || strings.ContainsAny(raw, "?#"):
+		errs = append(errs, FieldError{"GATEWAY_ANTHROPIC_PREFIX",
+			fmt.Sprintf(`must be a path starting with "/", got %q`, raw)})
+	default:
+		gatewayAnthropicPrefix = raw
+	}
 
 	// ── Capability source ─────────────────────────────────────
 	// One explicit mode, then per-mode validation. A companion variable set for
@@ -554,6 +573,7 @@ func Load(getenv func(string) string) (*Config, error) {
 			GatewayURL:                        gatewayURL,
 			GatewayModel:                      gatewayModel,
 			GatewaySchema:                     gatewaySchema,
+			GatewayAnthropicPrefix:            gatewayAnthropicPrefix,
 			GatewayTokenFile:                  env("GATEWAY_TOKEN_FILE"),
 			AllowInsecureCredentialForwarding: allowInsecureCredentialForwarding,
 		},

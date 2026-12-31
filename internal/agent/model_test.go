@@ -44,9 +44,36 @@ func TestResolveModel_Gateway(t *testing.T) {
 	}
 }
 
-// GATEWAY_URL ends in /v1 for the OpenAI client, which appends
-// /chat/completions. The Anthropic client appends /v1/messages itself, so the
-// same value must not produce /v1/v1/messages.
+// The gateway serves Anthropic's API under a prefix of its own and answers 404
+// elsewhere. GATEWAY_URL ends in /v1 for the OpenAI client, so that part has to
+// go before the prefix is added.
+func TestAnthropicGatewayURL(t *testing.T) {
+	for _, tc := range []struct{ url, prefix, want string }{
+		{"/v1", "", "/anthropic/v1/messages"},
+		{"/v1/", "", "/anthropic/v1/messages"},
+		{"", "", "/anthropic/v1/messages"},
+		{"/v1", "/", "/v1/messages"},
+		{"/v1", "/claude/", "/claude/v1/messages"},
+		{"/ai/v1", "", "/ai/anthropic/v1/messages"},
+	} {
+		path, _ := sentRequest(t, config.ModelConfig{}, func(cfg *config.ModelConfig, url string) {
+			loaded, err := config.Load(config.MapGetenv(map[string]string{
+				"AUTHN_TOKENREVIEW_API_URL": "https://control-plane.test", "AUTHZ_SAR_API_URL": "https://control-plane.test",
+				"MODEL_MODE": "gateway", "GATEWAY_SCHEMA": "anthropic", "GATEWAY_MODEL": "claude-x",
+				"GATEWAY_URL": url + tc.url, "GATEWAY_ANTHROPIC_PREFIX": tc.prefix,
+				"ALLOW_INSECURE_CREDENTIAL_FORWARDING": "true",
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			*cfg = loaded.Model
+		})
+		if path != tc.want {
+			t.Errorf("GATEWAY_URL=https://gw%s GATEWAY_ANTHROPIC_PREFIX=%q sent to %q, want %q", tc.url, tc.prefix, path, tc.want)
+		}
+	}
+}
+
 func TestResolveModel_GatewayAnthropicSchema(t *testing.T) {
 	tokenPath := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenPath, []byte("workload-token"), 0o600); err != nil {
@@ -62,11 +89,13 @@ func TestResolveModel_GatewayAnthropicSchema(t *testing.T) {
 	defer srv.Close()
 
 	m, err := ResolveModel(config.ModelConfig{
-		Mode:             config.ModelModeGateway,
-		GatewaySchema:    config.GatewaySchemaAnthropic,
-		GatewayModel:     "claude-sonnet-5",
-		GatewayURL:       srv.URL + "/v1/",
-		GatewayTokenFile: tokenPath,
+		Mode:          config.ModelModeGateway,
+		GatewaySchema: config.GatewaySchemaAnthropic,
+		GatewayModel:  "claude-sonnet-5",
+		GatewayURL:    srv.URL + "/v1/",
+
+		GatewayAnthropicPrefix: config.DefaultGatewayAnthropicPrefix,
+		GatewayTokenFile:       tokenPath,
 		// The test server is plaintext.
 		AllowInsecureCredentialForwarding: true,
 	}, nil)
@@ -88,8 +117,8 @@ func TestResolveModel_GatewayAnthropicSchema(t *testing.T) {
 	}
 	_ = s.Close()
 
-	if gotPath != "/v1/messages" {
-		t.Errorf("path = %q, want /v1/messages", gotPath)
+	if gotPath != "/anthropic/v1/messages" {
+		t.Errorf("path = %q, want /anthropic/v1/messages", gotPath)
 	}
 	if gotAuth != "Bearer workload-token" {
 		t.Errorf("Authorization = %q, want the workload token", gotAuth)

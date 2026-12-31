@@ -290,6 +290,30 @@ func TestLoad_GatewaySchema(t *testing.T) {
 	}
 }
 
+func TestLoad_GatewayAnthropicPrefix(t *testing.T) {
+	base := map[string]string{"MODEL_MODE": "gateway", "GATEWAY_URL": "https://gw", "GATEWAY_SCHEMA": "anthropic"}
+	for raw, want := range map[string]string{"": "/anthropic", "/": "/", "/claude": "/claude"} {
+		base["GATEWAY_ANTHROPIC_PREFIX"] = raw
+		cfg, err := load(t, base)
+		if err != nil {
+			t.Fatalf("GATEWAY_ANTHROPIC_PREFIX=%q: %v", raw, err)
+		}
+		if got := cfg.Model.GatewayAnthropicPrefix; got != want {
+			t.Errorf("GATEWAY_ANTHROPIC_PREFIX=%q: got %q, want %q", raw, got, want)
+		}
+	}
+	for _, raw := range []string{"anthropic", "https://gw/anthropic", "/a?b", "/a#b"} {
+		base["GATEWAY_ANTHROPIC_PREFIX"] = raw
+		if _, err := load(t, base); !hasFieldError(t, err, "GATEWAY_ANTHROPIC_PREFIX") {
+			t.Errorf("GATEWAY_ANTHROPIC_PREFIX=%q must be refused, got %v", raw, err)
+		}
+	}
+	base["GATEWAY_ANTHROPIC_PREFIX"], base["GATEWAY_SCHEMA"] = "/anthropic", "openai"
+	if _, err := load(t, base); !hasFieldError(t, err, "GATEWAY_ANTHROPIC_PREFIX") {
+		t.Errorf("the prefix without GATEWAY_SCHEMA=anthropic must be refused, got %v", err)
+	}
+}
+
 func TestLoad_GatewaySchemaOutsideGatewayModeIsAnError(t *testing.T) {
 	_, err := load(t, map[string]string{"MODEL_MODE": "mock", "GATEWAY_SCHEMA": "anthropic"})
 	if !hasFieldError(t, err, "GATEWAY_SCHEMA") {

@@ -33,3 +33,23 @@ jobs:
         run: go build ./...
       - name: Unit and integration tests
         run: go test ./...
+
+  # The model client against a real Envoy AI Gateway, with a stand-in for
+  # Anthropic behind it. Needs no secrets.
+  ai-gateway:
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MILO_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    # Without the gateway the test fails here instead of skipping.
+    env:
+      AIGW_REQUIRED: "true"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install the gateway
+        run: .github/scripts/install-aigw.sh
+      - name: Test against the gateway
+        run: go test -count=1 -v -run '^TestAIGateway$' ./internal/agent
