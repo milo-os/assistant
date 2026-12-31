@@ -28,8 +28,8 @@ func TestTurnIsToldWhenServicesDidNotLoad(t *testing.T) {
 	if len(model.requests) == 0 {
 		t.Fatal("the turn did not reach the model")
 	}
-	if !strings.Contains(model.requests[0].System, servicesUnavailableNote) {
-		t.Fatalf("system prompt does not say the services didn't load:\n%s", model.requests[0].System)
+	if !strings.Contains(model.requests[0].SystemText(), servicesUnavailableNote) {
+		t.Fatalf("system prompt does not say the services didn't load:\n%s", model.requests[0].SystemText())
 	}
 }
 
@@ -44,8 +44,8 @@ func TestTurnIsNotToldWhenServicesLoaded(t *testing.T) {
 			conv := New(Deps{Model: model, ModelMode: "mock", Emitter: noopEmitter(), Source: src})
 			runTurn(t, conv, Params{UserText: "hi", ProjectName: "demo-project", ContextID: "conv-1"})
 
-			if strings.Contains(model.requests[0].System, servicesUnavailableNote) {
-				t.Fatalf("system prompt says the services didn't load:\n%s", model.requests[0].System)
+			if strings.Contains(model.requests[0].SystemText(), servicesUnavailableNote) {
+				t.Fatalf("system prompt says the services didn't load:\n%s", model.requests[0].SystemText())
 			}
 		})
 	}

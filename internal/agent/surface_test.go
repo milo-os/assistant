@@ -114,7 +114,7 @@ func TestSurfaceReachesTheModelSystemPrompt(t *testing.T) {
 			if len(model.requests) == 0 {
 				t.Fatal("model was never called")
 			}
-			system := model.requests[0].System
+			system := model.requests[0].SystemText()
 			if !tt.wantSection {
 				want := BuildSystemPrompt("", "")
 				if note := mentionNote(p.ProjectName, p.Mentions); note != "" {

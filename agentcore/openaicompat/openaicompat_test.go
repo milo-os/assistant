@@ -669,3 +669,15 @@ func TestMapUsageLeavesCacheWritesOutOfInput(t *testing.T) {
 		t.Fatalf("usage = %+v, want %+v", got, want)
 	}
 }
+
+// This API gets no cache marks, so a turn's notes stay in the one system
+// message they have always been part of.
+func TestBuildParamsJoinsTurnNotesToTheSystemPrompt(t *testing.T) {
+	params := buildParams("gw", agentcore.Request{System: "sys", TurnNotes: "note"})
+	if len(params.Messages) != 1 || params.Messages[0].OfSystem == nil {
+		t.Fatalf("want one system message, got %+v", params.Messages)
+	}
+	if got := params.Messages[0].OfSystem.Content.OfString.Value; got != "sys\n\nnote" {
+		t.Errorf("system = %q", got)
+	}
+}

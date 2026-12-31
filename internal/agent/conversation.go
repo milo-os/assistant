@@ -466,17 +466,17 @@ func (c *Conversation) Run(ctx context.Context, params Params) *Stream {
 	turnCtx, turnSpan := tracer.Start(turnCtx, "conversation.turn")
 	turnStart := time.Now()
 
-	// The mention note and surface section are per-turn, so they are appended
-	// after the (stable) system prompt rather than composed into it.
-	system := BuildSystemPrompt(c.deps.Persona, composed.SystemPromptAddendum)
+	// These notes are per-turn, so they travel apart from the (stable) system
+	// prompt and follow it rather than being composed into it.
+	var notes []string
 	if !loaded {
-		system += "\n\n" + servicesUnavailableNote
+		notes = append(notes, servicesUnavailableNote)
 	}
 	if note := mentionNote(params.ProjectName, params.Mentions); note != "" {
-		system += "\n\n" + note
+		notes = append(notes, note)
 	}
 	if section := surfaceSection(params.Surface); section != "" {
-		system += "\n\n" + section
+		notes = append(notes, section)
 	}
 
 	gatedTools := gateExecTools(composed.Tools, params.ApprovalText, params.ProjectName,
@@ -495,7 +495,8 @@ func (c *Conversation) Run(ctx context.Context, params Params) *Stream {
 	gatedTools = withChoiceTool(gatedTools, params.Surface)
 	inner := agentcore.Run(turnCtx, agentcore.LoopOptions{
 		Model:           model,
-		System:          system,
+		System:          BuildSystemPrompt(c.deps.Persona, composed.SystemPromptAddendum),
+		TurnNotes:       strings.Join(notes, "\n\n"),
 		Messages:        messages,
 		Tools:           tracedTools(gatedTools, composed.Mutating, c.deps.Metrics),
 		EndsTurn:        endsTurnOn(params.Surface),
@@ -784,6 +785,7 @@ func summarize(ctx context.Context, model agentcore.Model, turns []history.Turn,
 		Messages:        messages,
 		MaxOutputTokens: summarizeMaxOutputTokens,
 		Headers:         headers,
+		OneOff:          true,
 	})
 	if err != nil {
 		return history.Turn{}, agentcore.Usage{}, fmt.Errorf("agent: summarize: %w", err)

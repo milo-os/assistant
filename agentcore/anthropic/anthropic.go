@@ -186,7 +186,8 @@ func (m *Model) Stream(ctx context.Context, req agentcore.Request) (agentcore.St
 		return nil, err
 	}
 	if m.cachePrompts {
-		markCacheBreakpoints(&params)
+		splitTurnNotes(&params, req)
+		markCacheBreakpoints(&params, req.OneOff)
 	}
 
 	reqOpts := make([]option.RequestOption, 0, len(req.Headers)+1)
@@ -393,8 +394,8 @@ func buildParams(modelID string, req agentcore.Request, fullToolSchemas bool) (a
 		Model:     anthropic.Model(modelID),
 		MaxTokens: maxTokens,
 	}
-	if req.System != "" {
-		params.System = []anthropic.TextBlockParam{{Text: req.System}}
+	if system := req.SystemText(); system != "" {
+		params.System = []anthropic.TextBlockParam{{Text: system}}
 	}
 	for _, def := range req.Tools {
 		tool, err := toolParam(def, fullToolSchemas)
@@ -409,19 +410,34 @@ func buildParams(modelID string, req agentcore.Request, fullToolSchemas bool) (a
 	return params, nil
 }
 
+// splitTurnNotes gives the turn's notes a system block of their own, after the
+// lasting prompt. Notes that change between turns then leave the tools and
+// prompt readable from the cache, if those are unchanged. The history comes
+// after the notes, so it still misses.
+func splitTurnNotes(params *anthropic.MessageNewParams, req agentcore.Request) {
+	if req.System == "" || req.TurnNotes == "" {
+		return
+	}
+	params.System = []anthropic.TextBlockParam{{Text: req.System}, {Text: req.TurnNotes}}
+}
+
 // markCacheBreakpoints places up to three of the four permitted cache
-// breakpoints: after the tools, after the system prompt, and on the final block
-// of the conversation. The agent loop resends the whole history on every step,
-// so the final breakpoint lets each step read the previous step's prefix from
-// the cache instead of paying full price for it again.
-func markCacheBreakpoints(params *anthropic.MessageNewParams) {
+// breakpoints: after the tools, after the lasting system prompt, and on the
+// final block of the conversation. The agent loop resends the whole history on
+// every step, so the final breakpoint lets each step read the previous step's
+// prefix from the cache instead of paying full price for it again. A one-off
+// request gets no final breakpoint, because nothing would read it.
+func markCacheBreakpoints(params *anthropic.MessageNewParams, oneOff bool) {
 	if n := len(params.Tools); n > 0 {
 		if cc := params.Tools[n-1].GetCacheControl(); cc != nil {
 			*cc = anthropic.NewCacheControlEphemeralParam()
 		}
 	}
-	if n := len(params.System); n > 0 {
-		params.System[n-1].CacheControl = anthropic.NewCacheControlEphemeralParam()
+	if len(params.System) > 0 {
+		params.System[0].CacheControl = anthropic.NewCacheControlEphemeralParam()
+	}
+	if oneOff {
+		return
 	}
 	for i := len(params.Messages) - 1; i >= 0; i-- {
 		if n := len(params.Messages[i].Content); n > 0 {

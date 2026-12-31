@@ -196,6 +196,11 @@ To turn caching on:
 Leave `GATEWAY_URL` as it is. The client swaps its trailing `/v1` for
 `GATEWAY_ANTHROPIC_PREFIX` and `/v1/messages`.
 
+The cache is read in order: tools, system prompt, the turn's own notes, history.
+A turn that mentions different resources from the last one still reads the tools
+and system prompt from the cache, but pays to cache the history again. A turn
+with different tools reads nothing.
+
 Cached tokens have meters of their own. See
 [Metering](./architecture/metering.md#what-each-token-meter-counts).
 

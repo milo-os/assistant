@@ -718,6 +718,45 @@ func TestStreamMarksCacheBreakpoints(t *testing.T) {
 	}
 }
 
+// Notes that change every turn must not change the block the cache mark is on.
+func TestStreamKeepsTurnNotesOutOfTheCachedSystemPrompt(t *testing.T) {
+	var cap capturedRequest
+	srv := fakeServer(t, textStreamSSE(), &cap)
+	defer srv.Close()
+
+	req := agentcore.Request{System: "sys", TurnNotes: "note", Messages: []agentcore.Message{agentcore.UserMessage("hi")}}
+	for cached, want := range map[bool]string{
+		true:  `[{"cache_control":{"type":"ephemeral"},"text":"sys","type":"text"},{"text":"note","type":"text"}]`,
+		false: `[{"text":"sys\n\nnote","type":"text"}]`,
+	} {
+		drain(t, mustStream(t, New(Options{ModelID: "claude-test", BaseURL: srv.URL, CachePrompts: cached}), req))
+		got, err := json.Marshal(cap.body["system"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("CachePrompts=%v: system = %s, want %s", cached, got, want)
+		}
+	}
+}
+
+func TestStreamDoesNotCacheOneOffMessages(t *testing.T) {
+	var cap capturedRequest
+	srv := fakeServer(t, textStreamSSE(), &cap)
+	defer srv.Close()
+
+	m := New(Options{ModelID: "claude-test", BaseURL: srv.URL, CachePrompts: true})
+	drain(t, mustStream(t, m, agentcore.Request{System: "sys", OneOff: true, Messages: []agentcore.Message{agentcore.UserMessage("hi")}}))
+
+	messages, _ := cap.body["messages"].([]any)
+	if n := countMarked(lastBlock(t, messages).(map[string]any)["content"]); n != 0 {
+		t.Errorf("a one-off request marked its messages: %v", messages)
+	}
+	if !cacheMarked(lastBlock(t, cap.body["system"])) {
+		t.Errorf("want the system prompt still marked, got %v", cap.body["system"])
+	}
+}
+
 func TestStreamCachesWithoutToolsOrSystem(t *testing.T) {
 	var cap capturedRequest
 	srv := fakeServer(t, textStreamSSE(), &cap)

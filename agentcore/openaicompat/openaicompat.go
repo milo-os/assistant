@@ -345,8 +345,8 @@ func buildParams(modelID string, req agentcore.Request) openai.ChatCompletionNew
 	if req.MaxOutputTokens > 0 {
 		params.MaxTokens = openai.Int(int64(req.MaxOutputTokens))
 	}
-	if req.System != "" {
-		params.Messages = append(params.Messages, openai.SystemMessage(req.System))
+	if system := req.SystemText(); system != "" {
+		params.Messages = append(params.Messages, openai.SystemMessage(system))
 	}
 	for _, def := range req.Tools {
 		params.Tools = append(params.Tools, toolParam(def))
