@@ -5,6 +5,8 @@
 # DefaultSARGroup/Resource/Verb = assistant.miloapis.com / conversations /
 # create, so Milo evaluates `assistant.miloapis.com/conversations.create`.
 # Change one and the other must change with it, or the deployment fails closed.
+# Reading a portal turn back is also gated on `conversations/messages.get`,
+# asked by the same file.
 #
 # `get` and `list` are the read side served by the conversations aggregated
 # apiserver (internal/apiserver/registry/conversation). They are declared so an

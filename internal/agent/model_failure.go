@@ -28,3 +28,18 @@ func (c *Conversation) logModelFailure(params Params, err error, retrying bool) 
 		slog.String("class", me.Class.String()),
 		slog.Bool("retrying", retrying))
 }
+
+// logPanic logs where a run or model call panicked. The error itself says
+// only that it failed.
+func (c *Conversation) logPanic(params Params, err error) {
+	var pe *agentcore.PanicError
+	if !errors.As(err, &pe) {
+		return
+	}
+	c.logger.Error("agent.run.panic",
+		slog.String("projectName", params.ProjectName),
+		slog.String("contextId", params.ContextID),
+		slog.String("taskId", params.TaskID),
+		slog.String("panic", pe.Value),
+		slog.String("stack", pe.Stack))
+}

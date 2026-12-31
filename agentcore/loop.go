@@ -98,6 +98,7 @@ type LoopOptions struct {
 //     read/write, and reports per-step usage through OnStep.
 //  5. A tool that errors, or an unknown tool name, becomes an error tool
 //     result fed back to the model — never a loop abort.
+//     A tool that panics does end the run, failed with a [PanicError].
 //  6. It emits the unified [StreamPart] kinds (text delta, tool call, tool
 //     result, step finish, finish, error).
 //  7. A result EndsTurn accepts finishes the run with [FinishStop] once its
@@ -127,6 +128,14 @@ func (r *run) emit(part StreamPart) bool {
 }
 
 func (r *run) drive() {
+	// Recovered here rather than left to [StreamFunc], so the failure still
+	// carries the usage of the steps that finished.
+	defer func() {
+		if p := recover(); p != nil {
+			r.emitError(newPanicError(p))
+		}
+	}()
+
 	stepLimit := r.opts.StepLimit
 	if stepLimit <= 0 {
 		stepLimit = DefaultStepLimit

@@ -127,6 +127,18 @@ func (s stubAuthorizer) AuthorizeProject(_ context.Context, p auth.Principal, pr
 	return auth.Unauthorized("Subject may not act on project " + projectName)
 }
 
+func (s stubAuthorizer) AuthorizeConversationRead(ctx context.Context, p auth.Principal, projectName string) error {
+	return s.AuthorizeProject(ctx, p, projectName)
+}
+
+// createOnlyAuthorizer lets a subject start turns but never read messages,
+// like a caller holding only the conversation-creator role.
+type createOnlyAuthorizer struct{ stubAuthorizer }
+
+func (createOnlyAuthorizer) AuthorizeConversationRead(_ context.Context, _ auth.Principal, projectName string) error {
+	return auth.Unauthorized("Subject may not read project " + projectName)
+}
+
 // testAuth returns the identity and access decisions the server tests assume:
 // alice may act on the test project, bob only on another one.
 func testAuth() (stubAuthenticator, stubAuthorizer) {

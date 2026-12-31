@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -330,4 +331,52 @@ func TestSAR_InvalidCARejected(t *testing.T) {
 // assertions against a test server (an empty base URL yields a bare path).
 func sarEndpointPath(project string) string {
 	return sarEndpoint("", project)
+}
+
+// questionReviewer allows only a create, as Milo does for a caller holding
+// just the conversation-creator role, and records every question.
+type questionReviewer struct{ asked []ResourceAttributes }
+
+func (q *questionReviewer) Review(_ context.Context, r *SubjectAccessReview) (*SubjectAccessReviewStatus, error) {
+	q.asked = append(q.asked, *r.Spec.ResourceAttributes)
+	return &SubjectAccessReviewStatus{Allowed: r.Spec.ResourceAttributes.Verb == "create"}, nil
+}
+
+// Reading messages is its own question, and a cached create never answers it.
+func TestSAR_ReadIsNotAnsweredByACachedCreate(t *testing.T) {
+	q := &questionReviewer{}
+	az := newSAR(t, SARConfig{Reviewer: q})
+	ctx, alice := context.Background(), Principal{Subject: "alice", UID: "1"}
+
+	if err := az.AuthorizeProject(ctx, alice, "projA"); err != nil {
+		t.Fatal(err)
+	}
+	assertStatus(t, az.AuthorizeConversationRead(ctx, alice, "projA"), 403)
+
+	want := ResourceAttributes{
+		Namespace: "projA", Verb: "get", Group: "assistant.miloapis.com",
+		Resource: "conversations", Subresource: "messages",
+	}
+	if len(q.asked) != 2 || q.asked[1] != want {
+		t.Fatalf("asked %+v, want a second question %+v", q.asked, want)
+	}
+}
+
+// A read the control plane cannot decide is refused, and an allowed one is
+// cached like any other.
+func TestSAR_ReadFailsClosedAndCaches(t *testing.T) {
+	ctx, alice := context.Background(), Principal{Subject: "alice"}
+	down := newSAR(t, SARConfig{Reviewer: &fakeReviewer{err: errors.New("connection refused")}})
+	assertStatus(t, down.AuthorizeConversationRead(ctx, alice, "projA"), 403)
+
+	fr := &fakeReviewer{status: &SubjectAccessReviewStatus{Allowed: true}}
+	az := newSAR(t, SARConfig{Reviewer: fr})
+	for range 2 {
+		if err := az.AuthorizeConversationRead(ctx, alice, "projA"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fr.count() != 1 {
+		t.Errorf("calls = %d, want 1 (cached)", fr.count())
+	}
 }

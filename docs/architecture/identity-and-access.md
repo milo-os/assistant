@@ -34,6 +34,9 @@ The SubjectAccessReview asks whether the subject may `create`
 project access as a Kubernetes permission means entitlement is expressed once,
 in the platform, and Patch inherits it — including revocation.
 
+Reconnecting to a portal turn returns what was said in it, so Patch also asks
+whether the subject may `get` `conversations/messages`.
+
 Patch authenticates its own review calls with its service account, which holds
 `system:auth-delegator` and nothing else. It can ask the control plane questions
 about a caller; it is never *granted* that caller's authority, and it holds no

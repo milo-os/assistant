@@ -85,6 +85,10 @@ type SendFunc func(StreamPart) bool
 // Close — HTTP adapters use it to close the underlying response body, and
 // the loop uses it to cancel its context. A producer that observes SendFunc
 // returning false should stop promptly so the goroutine does not leak.
+//
+// A panic in produce would otherwise crash the process, since no caller can
+// recover it from this goroutine. It ends the stream with a [StreamPartError]
+// carrying a [PanicError].
 func StreamFunc(produce func(send SendFunc), onClose func()) StreamReader {
 	ch := make(chan StreamPart)
 	done := make(chan struct{})
@@ -100,6 +104,11 @@ func StreamFunc(produce func(send SendFunc), onClose func()) StreamReader {
 				return false
 			}
 		}
+		defer func() {
+			if p := recover(); p != nil {
+				send(StreamPart{Kind: StreamPartError, FinishReason: FinishError, Err: newPanicError(p)})
+			}
+		}()
 		produce(send)
 	}()
 

@@ -193,7 +193,22 @@ func (m *authMiddleware) authorize(ctx context.Context, principal auth.Principal
 		if err != nil {
 			return m.storeUnavailable(err)
 		}
-		return m.checkTaskAccess(ctx, principal, stored.Task)
+		if err := m.checkTaskAccess(ctx, principal, stored.Task, m.authorizer.AuthorizeProject); err != nil {
+			return err
+		}
+		if !isPortalTurn(stored.Task) {
+			return nil
+		}
+		if peek.Method == methodCancelTask {
+			// a2a-go isn't running the turn, so it would only mark the task
+			// canceled. The turn would keep going while every other replica
+			// took it for ended: a reconnect would report it canceled, and its
+			// real cancel would be a 409.
+			return auth.Unauthorized("A portal turn can't be canceled over A2A")
+		}
+		// A portal turn's task holds its answer, which its own reconnect
+		// endpoint gives only to a caller who may read messages.
+		return m.checkTaskAccess(ctx, principal, stored.Task, m.authorizer.AuthorizeConversationRead)
 
 	case methodGetExtendedAgentCard:
 		project := tenantFromExtendedCardParams(peek.Params)
@@ -232,7 +247,9 @@ func (m *authMiddleware) authorize(ctx context.Context, principal auth.Principal
 // project other than the one the request was authorized for. An unknown task
 // passes (the library answers TaskNotFound); a task with no recorded owner is
 // refused, since nothing proves it belongs to the caller. The error never names
-// the owning project.
+// the owning project. A portal turn is refused too: it has its own run, a
+// second one would write into the same task, and the answer to the message
+// could be the turn's, which the caller may not be allowed to read.
 func (m *authMiddleware) checkContinuation(ctx context.Context, taskID a2a.TaskID, project string) error {
 	stored, err := m.taskStore.Get(ctx, taskID)
 	if errors.Is(err, a2a.ErrTaskNotFound) {
@@ -245,7 +262,17 @@ func (m *authMiddleware) checkContinuation(ctx context.Context, taskID a2a.TaskI
 	if owner == "" || owner != project {
 		return errTaskNotYours()
 	}
+	if isPortalTurn(stored.Task) {
+		return auth.Unauthorized("A portal turn can't be continued")
+	}
 	return nil
+}
+
+// isPortalTurn reports whether task records a turn of the chat stream
+// endpoint, which holds the turn's answer.
+func isPortalTurn(task *a2a.Task) bool {
+	origin, _ := task.Metadata[chatTaskOriginKey].(string)
+	return origin == chatTaskOrigin
 }
 
 // errTaskNotYours is the one refusal for a stored task the caller may not
@@ -256,17 +283,20 @@ func errTaskNotYours() *auth.Error {
 	return auth.Unauthorized("Task does not belong to the requested project")
 }
 
-// checkTaskAccess decides a GetTask or CancelTask on a stored task. A task with
+// checkTaskAccess decides a GetTask or CancelTask on a stored task, by asking
+// allowed about the project that owns it. A task with
 // no recorded owner is refused, as checkContinuation does: nothing proves it
 // belongs to the caller. An authorizer denial is replaced by errTaskNotYours;
 // any other authorizer failure (a 401, an unavailable control plane) passes
 // through unchanged.
-func (m *authMiddleware) checkTaskAccess(ctx context.Context, principal auth.Principal, task *a2a.Task) error {
+func (m *authMiddleware) checkTaskAccess(ctx context.Context, principal auth.Principal, task *a2a.Task,
+	allowed func(context.Context, auth.Principal, string) error,
+) error {
 	owner := assistanta2a.ProjectName(nil, task.Metadata)
 	if owner == "" {
 		return errTaskNotYours()
 	}
-	err := m.authorizer.AuthorizeProject(ctx, principal, owner)
+	err := allowed(ctx, principal, owner)
 	var authErr *auth.Error
 	if errors.As(err, &authErr) && authErr.Status == http.StatusForbidden {
 		return errTaskNotYours()
