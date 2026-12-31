@@ -278,7 +278,8 @@ async function tokens() {
   // Bonus cross-check vs sink (non-required — P6 owns the sink assertion).
   const sink = await fetch(`${SINK_URL}/events`).then((r) => r.json()).catch(() => []);
   const forConv = sink.filter((e) => !EXPECT_CONTEXT_ID || e?.data?.resource?.name === EXPECT_CONTEXT_ID);
-  const sIn = forConv.filter((e) => /input-tokens/.test(e?.type ?? '')).reduce((s, e) => s + Number(e?.data?.value ?? 0), 0);
+  // The gateway counts the whole prompt; the sink splits it across three meters.
+  const sIn = forConv.filter((e) => /(input|cache-read|cache-write)-tokens/.test(e?.type ?? '')).reduce((s, e) => s + Number(e?.data?.value ?? 0), 0);
   const sOut = forConv.filter((e) => /output-tokens/.test(e?.type ?? '')).reduce((s, e) => s + Number(e?.data?.value ?? 0), 0);
   record('pg.tokens.equal_sink', 'gateway-counted tokens equal the sink self-reported totals', gIn === sIn && gOut === sOut,
     `gateway in/out=${gIn}/${gOut} sink in/out=${sIn}/${sOut} (delta in=${gIn - sIn} out=${gOut - sOut})`, false);

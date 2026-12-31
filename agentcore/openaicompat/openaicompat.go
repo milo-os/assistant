@@ -313,11 +313,12 @@ func headerOf(res *http.Response) http.Header {
 }
 
 // mapUsage normalizes Chat Completions usage into [agentcore.Usage].
-// prompt_tokens already includes cached tokens, so Input maps to it
-// directly; the prompt-token cache breakdown supplies CacheRead/CacheWrite.
+// prompt_tokens counts the whole prompt, both tokens read from the cache and
+// tokens written to it. Input leaves the written ones out, because CacheWrite
+// carries them.
 func mapUsage(u openai.CompletionUsage) agentcore.Usage {
 	return agentcore.Usage{
-		Input:      u.PromptTokens,
+		Input:      max(u.PromptTokens-u.PromptTokensDetails.CacheWriteTokens, 0),
 		Output:     u.CompletionTokens,
 		CacheRead:  u.PromptTokensDetails.CachedTokens,
 		CacheWrite: u.PromptTokensDetails.CacheWriteTokens,

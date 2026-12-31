@@ -19,6 +19,21 @@ usage attributes to the service that did the work rather than to Patch. That is
 what makes a provider's tools a billable contribution rather than a cost Patch
 absorbs.
 
+## What each token meter counts
+
+Every prompt token lands on exactly one of three meters, so a cached token is
+never billed twice.
+
+| Meter | Counts |
+|---|---|
+| `input-tokens` | Prompt tokens neither read from the cache nor written to it |
+| `cache-read-tokens` | Prompt tokens read from the cache |
+| `cache-write-tokens` | Prompt tokens written to the cache |
+| `output-tokens` | Tokens the model generated |
+
+The whole prompt is the sum of the first three. A turn whose prompt came
+entirely from the cache reports no input tokens and still bills its message.
+
 ## Where the numbers come from
 
 Token counts come from the AI gateway rather than from the service's own

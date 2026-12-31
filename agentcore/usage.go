@@ -23,11 +23,10 @@ package agentcore
 // Field semantics are normalized across providers so that callers never
 // have to know which model produced the numbers:
 //
-//   - Input is the total number of prompt tokens billed as input,
-//     INCLUSIVE of any tokens served from the prompt cache (CacheRead) and
-//     EXCLUSIVE of tokens written to the cache (CacheWrite). This matches
-//     the convention that a cache read still counts toward input while a
-//     cache write is billed on its own axis.
+//   - Input is the total number of prompt tokens, INCLUSIVE of any tokens
+//     served from the prompt cache (CacheRead) and EXCLUSIVE of tokens
+//     written to the cache (CacheWrite). Billing takes CacheRead back out
+//     of it, so an adapter that breaks this rule bills the wrong amount.
 //   - Output is the number of generated (completion) tokens.
 //   - CacheRead is the subset of prompt tokens served from the cache.
 //   - CacheWrite is the number of tokens written to the cache on this

@@ -183,9 +183,8 @@ Anthropic-schema backend. `MODEL_MODE=anthropic` does not cache.
 Chat turns run in both the assistant and the API server, and each reads its own
 environment. Set `GATEWAY_SCHEMA` and `GATEWAY_MODEL` on both.
 
-> **Billing:** the input-token meter includes cached reads, and the cache-read
-> meter counts them again. Do not turn this on where both meters are priced for
-> the model in use until the input meter leaves cached reads out.
+Cached tokens have meters of their own. See
+[Metering](./architecture/metering.md#what-each-token-meter-counts).
 
 ### Transport and trust
 

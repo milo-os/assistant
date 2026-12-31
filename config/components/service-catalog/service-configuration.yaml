@@ -51,7 +51,8 @@ spec:
     - name: assistant.miloapis.com/conversation/input-tokens
       displayName: Input tokens
       description: |
-        Prompt and context you send with each AI assistant request.
+        Prompt and context you send with each AI assistant request, not
+        counting content reused from cache or saved to it.
       kind: Delta
       unit: "{token}"
       # Per-model unit economics: each model has a different cost, so the
