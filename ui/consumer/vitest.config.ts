@@ -8,5 +8,8 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     include: ['src/**/*.test.{ts,tsx}', '*.test.ts'],
+    // datum-ui's assistant imports streamdown's stylesheet, which Node can't
+    // load by itself.
+    server: { deps: { inline: [/@datum-cloud\/datum-ui/] } },
   },
 });
