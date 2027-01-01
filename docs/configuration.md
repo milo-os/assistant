@@ -160,9 +160,10 @@ the gateway** (`llmRequestCosts`) and upstream credentials are injected
 
 Two properties this mode guarantees from the service side:
 
-- **No upstream credential in the service.** The client sends **no
-  `Authorization` header** — the gateway owns the real key. There is no
-  model API key in the service env in this mode.
+- **No upstream credential in the service.** The gateway owns the real key,
+  and there is no model API key in the service env in this mode. The client
+  sends an `Authorization` header only when `GATEWAY_TOKEN_FILE` is set, and
+  that token identifies the workload to the gateway.
 - **Consumer attribution on every model call.** Each request carries
   `x-datum-project: <projectName>`, `x-datum-conversation: <contextId>`,
   and `x-datum-agent: patch`, so the gateway can meter and attribute usage
@@ -194,7 +195,9 @@ To turn caching on:
    environment.
 
 Leave `GATEWAY_URL` as it is. The client swaps its trailing `/v1` for
-`GATEWAY_ANTHROPIC_PREFIX` and `/v1/messages`.
+`GATEWAY_ANTHROPIC_PREFIX` and `/v1/messages`. This assumes the gateway serves
+its OpenAI API at the default prefix, `/`. With any other prefix, the swapped
+URL keeps that prefix and the request fails.
 
 The cache is read in order: tools, system prompt, the turn's own notes, history.
 A turn that mentions different resources from the last one still reads the tools
