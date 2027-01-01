@@ -98,7 +98,8 @@ data: {"type":"message_stop"}
 
 // TestAIGateway runs the documented GATEWAY_SCHEMA=anthropic settings against a
 // real Envoy AI Gateway with a stand-in for Anthropic behind it. AIGW_BIN names
-// the gateway's standalone binary; .github/scripts/install-aigw.sh fetches it.
+// the gateway's standalone binary and AIGW_DATA_HOME the directory holding its
+// Envoy; .github/scripts/install-aigw.sh fetches both.
 //
 // The standalone gateway takes its endpoint prefixes from the same code as the
 // one a cluster runs, but not from the Helm chart, so this does not prove how
