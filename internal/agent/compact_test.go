@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -136,6 +137,53 @@ func TestCompactSupersededByAnotherCompaction(t *testing.T) {
 		if got := counterValue(t, m.CompactionTotal, "assistant_history_compaction_total", map[string]string{"outcome": outcome}); got != want {
 			t.Fatalf("compaction %s count = %v, want %v", outcome, got, want)
 		}
+	}
+}
+
+// TestCompactReportsALateTurn: a turn that began earlier is stored before
+// existing ones while the summary is being written. The store refuses the
+// compaction, and since nothing was compacted Compact says so.
+func TestCompactReportsALateTurn(t *testing.T) {
+	for _, compactedBefore := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compacted before %v", compactedBefore), func(t *testing.T) {
+			testCompactReportsALateTurn(t, compactedBefore)
+		})
+	}
+}
+
+func testCompactReportsALateTurn(t *testing.T, compactedBefore bool) {
+	model := &compactModel{}
+	store := newSpyStore()
+	m := appmetrics.New()
+	conv := New(Deps{Model: model, ModelMode: "mock", Emitter: noopEmitter(),
+		History: store, HistoryTokenBudget: 1_000_000, Metrics: m})
+	params := Params{ProjectName: "demo-project", ContextID: "conv-late-turn"}
+	fillTurns(t, conv, params, 3)
+
+	ctx := context.Background()
+	if compactedBefore {
+		if err := conv.Compact(ctx, params); err != nil {
+			t.Fatal(err)
+		}
+		fillTurns(t, conv, params, 2)
+	}
+	model.duringSummarize = func() {
+		model.duringSummarize = nil
+		if err := store.Append(ctx, params.ProjectName, params.ContextID, history.Turn{
+			UserText: "late", Status: history.TurnInterrupted, StartedAt: time.Now().Add(-time.Hour),
+		}); err != nil {
+			t.Errorf("late Append: %v", err)
+		}
+	}
+	if err := conv.Compact(ctx, params); !errors.Is(err, errTurnDuringCompact) {
+		t.Fatalf("Compact = %v, want errTurnDuringCompact", err)
+	}
+	if got := counterValue(t, m.CompactionTotal, "assistant_history_compaction_total", map[string]string{"outcome": "failed_open"}); got != 1 {
+		t.Fatalf("failed_open count = %v, want 1", got)
+	}
+	// Trying again works.
+	if err := conv.Compact(ctx, params); err != nil {
+		t.Fatalf("second Compact = %v", err)
 	}
 }
 

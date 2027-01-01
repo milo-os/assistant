@@ -400,6 +400,9 @@ func (c *Conversation) composeObserver(params Params) func(capability.Capability
 // Composition always happens; the MCP sessions are always closed and usage is
 // always metered (best-effort) when the stream finalizes.
 func (c *Conversation) Run(ctx context.Context, params Params) *Stream {
+	// Taken before any setup, which can take seconds (connecting to
+	// capabilities, compacting history): history keeps turns in this order.
+	receivedAt := time.Now()
 	docs, loaded := c.loadDocuments(ctx, params)
 
 	var (
@@ -442,7 +445,7 @@ func (c *Conversation) Run(ctx context.Context, params Params) *Stream {
 		// with a message the caller sees, and the cause goes to the log.
 		c.logger.Error("agent.capability.compose_failed",
 			"taskId", params.TaskID, "projectName", params.ProjectName, "error", err.Error())
-		return c.failedStream(ctx, params, errComposeFailed)
+		return c.failedStream(ctx, params, receivedAt, errComposeFailed)
 	}
 
 	maxOutputTokens := c.deps.MaxOutputTokens
@@ -515,6 +518,7 @@ func (c *Conversation) Run(ctx context.Context, params Params) *Stream {
 		ctx:         ctx,
 		cancelTurn:  cancelTurn,
 		turnSpan:    turnSpan,
+		receivedAt:  receivedAt,
 		turnStart:   turnStart,
 		conv:        c,
 		params:      params,
@@ -546,9 +550,10 @@ const errEmptyAnswer = "the assistant finished without an answer"
 // failedStream returns a Stream that yields no events and finalizes as
 // [StateFailed] with msg, for a turn that cannot start at all. It still
 // records the turn metric and meters nothing, like any other failed turn.
-func (c *Conversation) failedStream(ctx context.Context, params Params, msg string) *Stream {
+func (c *Conversation) failedStream(ctx context.Context, params Params, receivedAt time.Time, msg string) *Stream {
 	return &Stream{
 		ctx:         ctx,
+		receivedAt:  receivedAt,
 		turnStart:   time.Now(),
 		conv:        c,
 		params:      params,
@@ -650,11 +655,13 @@ func (c *Conversation) maybeCompact(ctx context.Context, params Params, window h
 // The store is told which turns the summary replaces by position (the last
 // of them sits just before the first kept turn), not handed a new list of
 // turns to store, so a turn another request appends while the summary is
-// being generated stays in history after keep. If another compaction of the
-// same conversation (another replica, a racing /compact) committed first, the
-// store refuses this one ([history.ErrCompactStale]) and nothing is written:
-// that is not a failure, the history is already compacted, so compactNow
-// reports success and carries on with the history as it now stands.
+// being generated stays in history after keep. If the positions changed in the
+// meantime the store refuses ([history.ErrCompactStale]) and nothing is
+// written. When another compaction of the same conversation (another replica,
+// a racing /compact) did that, it is not a failure: the history is already
+// compacted, so compactNow reports success and carries on with the history as
+// it now stands. When a late turn did, nothing was compacted, which is a
+// failure like any other.
 func (c *Conversation) compactNow(ctx context.Context, params Params, window history.Window) ([]history.Turn, error) {
 	turns := window.Turns
 	if len(turns) == 0 {
@@ -688,7 +695,7 @@ func (c *Conversation) compactNow(ctx context.Context, params Params, window his
 	through := compactThrough(window, batchLen)
 	err = c.deps.History.Compact(ctx, params.ProjectName, params.ContextID, summary, through, window.Compactions)
 	if errors.Is(err, history.ErrCompactStale) {
-		return c.afterStaleCompaction(ctx, params, turns), nil
+		return c.afterStaleCompaction(ctx, params, turns)
 	}
 	if err != nil {
 		c.logger.Warn("agent.history.compact_failed",
@@ -716,23 +723,35 @@ func compactThrough(window history.Window, batchLen int) int64 {
 	return window.Head
 }
 
-// afterStaleCompaction handles a Compact refused because another compaction
-// of the conversation committed after window was read: it counts the outcome
-// and re-reads the history that compaction left, falling back to the turns it
-// was given if that read fails (the automatic caller truncates them as it
-// would have without compaction).
-func (c *Conversation) afterStaleCompaction(ctx context.Context, params Params, turns []history.Turn) []history.Turn {
+// afterStaleCompaction handles a Compact refused because positions changed
+// after window was read. It re-reads the history: a new summary at its head
+// means another compaction committed, which counts as superseded and leaves
+// that history to carry on with. Without one, a late turn was put before
+// stored ones and nothing was compacted, so it returns the turns it was given
+// and an error. If the re-read fails it cannot tell, and assumes a compaction
+// (the automatic caller truncates the turns as it would have without one).
+func (c *Conversation) afterStaleCompaction(ctx context.Context, params Params, turns []history.Turn) ([]history.Turn, error) {
+	window, err := c.deps.History.Window(ctx, params.ProjectName, params.ContextID)
+	if err == nil && (len(window.Turns) == 0 || !history.IsSummaryTurn(window.Turns[0]) || window.Turns[0] == turns[0]) {
+		c.logger.Warn("agent.history.compact_failed",
+			"projectName", params.ProjectName, "contextId", params.ContextID, "error", errTurnDuringCompact.Error())
+		c.deps.Metrics.RecordCompaction("failed_open")
+		return turns, errTurnDuringCompact
+	}
 	c.logger.Info("agent.history.compact_superseded",
 		"projectName", params.ProjectName, "contextId", params.ContextID)
 	c.deps.Metrics.RecordCompaction("superseded")
-	window, err := c.deps.History.Window(ctx, params.ProjectName, params.ContextID)
 	if err != nil {
 		c.logger.Warn("agent.history.load_failed",
 			"projectName", params.ProjectName, "contextId", params.ContextID, "error", err.Error())
-		return turns
+		return turns, nil
 	}
-	return window.Turns
+	return window.Turns, nil
 }
+
+// errTurnDuringCompact is what compactNow reports when an earlier turn ended,
+// and took its place in history, while the summary was being written.
+var errTurnDuringCompact = errors.New("agent: compact: an earlier turn ended meanwhile; try again")
 
 // ErrNothingToCompact is returned by [Conversation.Compact] when the
 // conversation has no stored history to summarize (new conversation, or
@@ -917,6 +936,7 @@ type Stream struct {
 	ctx         context.Context
 	cancelTurn  context.CancelFunc
 	turnSpan    trace.Span
+	receivedAt  time.Time // when Run was called, before setup
 	turnStart   time.Time
 	conv        *Conversation
 	params      Params
@@ -1166,7 +1186,7 @@ func (s *Stream) recordHistory() {
 		return
 	}
 	err := store.Append(context.WithoutCancel(s.ctx), s.params.ProjectName, s.params.ContextID,
-		history.Turn{UserText: s.params.UserText, AssistantText: answer, Status: turnStatus(s.state)})
+		history.Turn{UserText: s.params.UserText, AssistantText: answer, Status: turnStatus(s.state), StartedAt: s.receivedAt})
 	if err != nil {
 		s.conv.logger.Warn("agent.history.append_failed",
 			"projectName", s.params.ProjectName, "contextId", s.params.ContextID, "error", err.Error())

@@ -1007,6 +1007,83 @@ func storeConformance(t *testing.T, newStore func(t *testing.T) interface {
 			}
 		}
 	})
+
+	// A stopped turn can end after the follow-up sent once it was stopped.
+	t.Run("a turn is placed by when it began, not when it ended", func(t *testing.T) {
+		s := newStore(t)
+		project, contextID := fresh("late")
+		began := time.Now().Add(-time.Minute)
+		add := func(text string, after time.Duration, status TurnStatus) {
+			t.Helper()
+			turn := Turn{UserText: text, AssistantText: "a", Status: status, StartedAt: began.Add(after)}
+			if err := s.Append(ctx, project, contextID, turn); err != nil {
+				t.Fatal(err)
+			}
+		}
+		transcript := func() string {
+			t.Helper()
+			msgs, err := s.Messages(ctx, project, contextID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out []string
+			for i, m := range msgs {
+				if m.Seq != int64(i+1) {
+					t.Fatalf("seq %d at index %d: %+v", m.Seq, i, msgs)
+				}
+				if m.Role != "assistant" {
+					out = append(out, m.Role+":"+m.Content+":"+string(m.Status))
+				}
+			}
+			return strings.Join(out, " ")
+		}
+
+		add("second", 2*time.Second, TurnCompleted)
+		add("first", 1*time.Second, TurnInterrupted)
+		if got, want := transcript(), "user:first:interrupted user:second:completed"; got != want {
+			t.Fatalf("transcript = %s, want %s", got, want)
+		}
+		conv, err := s.GetConversation(ctx, project, contextID)
+		if err != nil || conv.Title != "first" || conv.TurnCount != 2 {
+			t.Fatalf("conversation = %+v, %v; want title first and 2 turns", conv, err)
+		}
+
+		// The model is replayed the same order, without the start times.
+		add("fourth", 4*time.Second, TurnCompleted)
+		before, err := s.Window(ctx, project, contextID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		add("third", 3*time.Second, TurnCompleted)
+		after, err := s.Window(ctx, project, contextID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := userTexts(after.Turns); got != "second third fourth" {
+			t.Fatalf("replayed %s", got)
+		}
+		if got := fmt.Sprint(after.Positions, after.Head); got != "[2 3 4] 4" {
+			t.Fatalf("positions = %s, want [2 3 4] 4", got)
+		}
+		if !after.Turns[0].StartedAt.IsZero() {
+			t.Fatalf("turn read back with a start time: %+v", after.Turns[0])
+		}
+
+		// Positions read before the late turn no longer name the same turns.
+		err = s.Compact(ctx, project, contextID, NewSummaryTurn("digest"), before.Head, before.Compactions)
+		if !errors.Is(err, ErrCompactStale) {
+			t.Fatalf("compact from before the late turn: %v, want ErrCompactStale", err)
+		}
+
+		// A summary stands for everything before it, so a late turn follows it.
+		if err := s.Compact(ctx, project, contextID, NewSummaryTurn("digest"), 3, after.Compactions); err != nil {
+			t.Fatal(err)
+		}
+		add("late", 0, TurnInterrupted)
+		if got, want := transcript(), "summary:digest:completed user:late:interrupted user:fourth:completed"; got != want {
+			t.Fatalf("transcript = %s, want %s", got, want)
+		}
+	})
 }
 
 // appendTurns appends turns u<from>..u<to> (answers a<i>) in order.

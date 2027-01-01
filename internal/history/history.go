@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -62,12 +63,12 @@ type Reader interface {
 // nothing was changed.
 var ErrCompactRange = errors.New("compaction position outside the conversation")
 
-// ErrCompactStale is returned by [Store.Compact] when the conversation has
-// been compacted since the caller read the [Window] it computed through from.
-// Compaction renumbers positions, so a through from the older numbering would
-// name turns that were never summarized; the store refuses it and changes
-// nothing. It means another compaction already ran.
-var ErrCompactStale = errors.New("conversation compacted since the window was read")
+// ErrCompactStale is returned by [Store.Compact] when the conversation's turns
+// have been renumbered since the caller read the [Window] it computed through
+// from, by another compaction or by an Append that put a late turn before
+// stored ones. A through from the older numbering would name turns that were
+// never summarized; the store refuses it and changes nothing.
+var ErrCompactStale = errors.New("conversation renumbered since the window was read")
 
 // TurnStatus is how a stored turn ended. Every turn is stored, whatever its
 // outcome, so the user's question is never lost; only [TurnCompleted] turns
@@ -100,6 +101,10 @@ type Turn struct {
 	AssistantText string
 	// Status is how the turn ended. Empty means [TurnCompleted].
 	Status TurnStatus
+	// StartedAt is when the turn began, which is where [Store.Append] puts it
+	// in the conversation. Zero means it began as it was stored. It is only
+	// read by Append: a turn read back carries none.
+	StartedAt time.Time
 }
 
 // Replayable reports whether t belongs in the model's replay window: only a
@@ -133,7 +138,9 @@ func normalizeTurn(turn Turn) (Turn, error) {
 //
 // Compactions is how many times the conversation had been compacted when the
 // window was read. Compaction renumbers positions, so [Store.Compact] takes it
-// back and refuses ([ErrCompactStale]) a position from an older numbering.
+// back and refuses ([ErrCompactStale]) a position from an older numbering. An
+// Append that puts a late turn before stored ones renumbers them too, and so
+// counts as well.
 type Window struct {
 	Turns       []Turn
 	Positions   []int64
@@ -269,8 +276,11 @@ type Store interface {
 	// Window is Turns plus the stored position of the newest turn returned,
 	// which is what a later Compact needs to name the turns it replaces.
 	Window(ctx context.Context, projectName, contextID string) (Window, error)
-	// Append records one turn, whatever its [Turn.Status], at the end of the
-	// conversation. An unknown status is [ErrInvalidTurnStatus].
+	// Append records one turn, whatever its [Turn.Status], after the stored
+	// turns that began before it (see [Turn.StartedAt]). That is the end of
+	// the conversation unless turns overlapped: a stopped turn can outlive
+	// the follow-up sent after it. An unknown status is
+	// [ErrInvalidTurnStatus].
 	Append(ctx context.Context, projectName, contextID string, turn Turn) error
 	// Compact atomically replaces every stored turn at a position up to and
 	// including through with summary. Turns after through stay, in order,
@@ -367,8 +377,8 @@ type memoryMeta struct {
 	// by the retention trim, and Compact renumbers it. The stored slice holds
 	// positions head-len+1 .. head.
 	head int64
-	// compactions counts successful Compact calls, the counterpart of the
-	// Postgres store's compactions column.
+	// compactions counts how often positions were renumbered, the counterpart
+	// of the Postgres store's compactions column.
 	compactions int64
 }
 
@@ -418,6 +428,7 @@ func (s *MemoryStore) Window(_ context.Context, projectName, contextID string) (
 		if !t.Replayable() {
 			continue
 		}
+		t.StartedAt = time.Time{}
 		out = append(out, t)
 		positions = append(positions, first+int64(i))
 	}
@@ -449,7 +460,19 @@ func (s *MemoryStore) Append(_ context.Context, projectName, contextID string, t
 	m.lastActiveAt = now
 	m.archivedAt = time.Time{}
 	m.head++
-	turns := append(s.turns[key], turn)
+	if turn.StartedAt.IsZero() {
+		turn.StartedAt = now
+	}
+	// A summary turn has no start, so nothing is ever put before it.
+	turns := s.turns[key]
+	at := len(turns)
+	for at > 0 && turns[at-1].StartedAt.After(turn.StartedAt) {
+		at--
+	}
+	if at < len(turns) {
+		m.compactions++
+	}
+	turns = slices.Insert(turns, at, turn)
 	if len(turns) > MaxTurnsPerConversation {
 		// Copy the kept tail into a fresh slice so the dropped turns' text is
 		// released — re-slicing alone would pin the whole backing array.

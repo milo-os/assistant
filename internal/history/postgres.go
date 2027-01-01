@@ -84,11 +84,11 @@ var schema = []string{
 	// archived". A timestamp rather than a boolean because the API reports
 	// when, and a nullable column needs no backfill for rows that predate it.
 	`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS archived_at timestamptz`,
-	// How many times the conversation has been compacted (see
-	// [Window.Compactions]). Compact renumbers turn positions, so it checks
-	// this under its row lock and refuses a position read before another
-	// compaction. Rows that predate it start at 0, which is what they would
-	// have read anyway.
+	// How many times the conversation's turns were renumbered, by a compaction
+	// or a late Append (see [Window.Compactions]). Compact checks this under
+	// its row lock and refuses a position read before another renumbering.
+	// Rows that predate it start at 0, which is what they would have read
+	// anyway.
 	`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS compactions bigint NOT NULL DEFAULT 0`,
 	// The default listing (archived_at IS NULL) is served by
 	// conversations_by_project_activity above: it walks the project's rows
@@ -467,9 +467,11 @@ func (s *PostgresStore) Messages(ctx context.Context, projectName, contextID str
 
 // Append implements [Store]: one transaction that bumps the conversation's
 // turn count (creating it if new) and inserts the turn's two message rows,
-// both carrying the turn's status.
-// The RETURNING-ed turn count assigns seq, so concurrent appenders serialize
-// on the conversation row and never collide. Over-long turn text is truncated
+// both carrying the turn's status. The user row's created_at is when the turn
+// began, and a turn that began before stored ones moves those up to take its
+// place.
+// The upsert locks the conversation row, so concurrent appenders serialize on
+// it and never collide. Over-long turn text is truncated
 // to MaxStoredContentLen and the conversation is pruned to maxTurns, both in
 // the same transaction, so a single conversation cannot grow without bound.
 // The upsert also clears archived_at: a new turn in an archived conversation
@@ -487,22 +489,63 @@ func (s *PostgresStore) Append(ctx context.Context, projectName, contextID strin
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var turnNo int64
+	// The start is sent as an age and taken off the database's clock, so turns
+	// run by replicas whose clocks differ still compare. now() is when the
+	// transaction began, so the age is taken here, not before a wait for a
+	// connection. That orders turns to within a database round trip, far less
+	// than the gap between two messages from one person.
+	var age time.Duration
+	if !turn.StartedAt.IsZero() {
+		age = max(time.Since(turn.StartedAt), 0)
+	}
+	var (
+		turnNo    int64
+		startedAt time.Time
+	)
 	err = tx.QueryRow(ctx,
 		`INSERT INTO conversations (project_name, context_id, turn_count)
 		 VALUES ($1, $2, 1)
 		 ON CONFLICT (project_name, context_id) DO UPDATE
 		   SET turn_count = conversations.turn_count + 1, last_active_at = now(), archived_at = NULL
-		 RETURNING turn_count`,
-		projectName, contextID).Scan(&turnNo)
+		 RETURNING turn_count, now() - $3 * interval '1 microsecond'`,
+		projectName, contextID, age.Microseconds()).Scan(&turnNo, &startedAt)
 	if err != nil {
 		return fmt.Errorf("conversation store: bump conversation: %w", err)
 	}
 
+	// The turn goes right after the newest stored turn that began no later
+	// than it, or after a summary, which stands for everything before it. The
+	// walk starts at the newest turn, so it normally reads one row.
+	var at int64
+	err = tx.QueryRow(ctx,
+		`SELECT COALESCE(
+			(SELECT (seq + 1) / 2 + 1 FROM messages
+			  WHERE project_name = $1 AND context_id = $2 AND seq % 2 = 1
+			    AND (created_at <= $3 OR content = $4)
+			  ORDER BY seq DESC LIMIT 1),
+			(SELECT (min(seq) + 1) / 2 FROM messages
+			  WHERE project_name = $1 AND context_id = $2),
+			$5)`,
+		projectName, contextID, startedAt, summaryUserMarker, turnNo).Scan(&at)
+	if err != nil {
+		return fmt.Errorf("conversation store: place turn: %w", err)
+	}
+	if at < turnNo {
+		if err := renumber(ctx, tx, projectName, contextID, 2*(at-1), 2); err != nil {
+			return fmt.Errorf("conversation store: renumber messages: %w", err)
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE conversations SET compactions = compactions + 1
+			 WHERE project_name = $1 AND context_id = $2`,
+			projectName, contextID); err != nil {
+			return fmt.Errorf("conversation store: count renumbering: %w", err)
+		}
+	}
+
 	_, err = tx.Exec(ctx,
-		`INSERT INTO messages (project_name, context_id, seq, role, content, status)
-		 VALUES ($1, $2, $3, 'user', $4, $7), ($1, $2, $5, 'assistant', $6, $7)`,
-		projectName, contextID, 2*turnNo-1, turn.UserText, 2*turnNo, turn.AssistantText, string(turn.Status))
+		`INSERT INTO messages (project_name, context_id, seq, role, content, status, created_at)
+		 VALUES ($1, $2, $3, 'user', $4, $7, $8), ($1, $2, $5, 'assistant', $6, $7, now())`,
+		projectName, contextID, 2*at-1, turn.UserText, 2*at, turn.AssistantText, string(turn.Status), startedAt)
 	if err != nil {
 		return fmt.Errorf("conversation store: insert messages: %w", err)
 	}
@@ -525,6 +568,24 @@ func (s *PostgresStore) Append(ctx context.Context, projectName, contextID strin
 		return fmt.Errorf("conversation store: commit append: %w", err)
 	}
 	return nil
+}
+
+// renumber adds by to the seq of every message past after, in the caller's
+// transaction. The rows go through negative seq first: moving them in one
+// UPDATE can collide with a row not yet moved, since the primary key is
+// checked row by row.
+func renumber(ctx context.Context, tx pgx.Tx, projectName, contextID string, after, by int64) error {
+	if _, err := tx.Exec(ctx,
+		`UPDATE messages SET seq = -seq
+		 WHERE project_name = $1 AND context_id = $2 AND seq > $3`,
+		projectName, contextID, after); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx,
+		`UPDATE messages SET seq = -seq + $3
+		 WHERE project_name = $1 AND context_id = $2 AND seq < 0`,
+		projectName, contextID, by)
+	return err
 }
 
 // Compact implements [Store.Compact] by turn position, in one transaction.
@@ -576,20 +637,9 @@ func (s *PostgresStore) Compact(ctx context.Context, projectName, contextID stri
 	}
 
 	// Turn k > through becomes turn k-through+1, i.e. seq drops by
-	// 2*(through-1) (or rises by 2 when through is 0). The rows go through
-	// negative seq first: moving them in one UPDATE can collide with a row
-	// not yet moved, since the primary key is checked row by row.
-	if shift := 2 * (through - 1); shift != 0 {
-		if _, err := tx.Exec(ctx,
-			`UPDATE messages SET seq = -seq
-			 WHERE project_name = $1 AND context_id = $2 AND seq > $3`,
-			projectName, contextID, 2*through); err != nil {
-			return fmt.Errorf("conversation store: compact: renumber messages: %w", err)
-		}
-		if _, err := tx.Exec(ctx,
-			`UPDATE messages SET seq = -seq - $3
-			 WHERE project_name = $1 AND context_id = $2 AND seq < 0`,
-			projectName, contextID, shift); err != nil {
+	// 2*(through-1) (or rises by 2 when through is 0).
+	if by := 2 * (1 - through); by != 0 {
+		if err := renumber(ctx, tx, projectName, contextID, 2*through, by); err != nil {
 			return fmt.Errorf("conversation store: compact: renumber messages: %w", err)
 		}
 	}

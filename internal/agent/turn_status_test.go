@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -182,6 +183,101 @@ func TestInterruptedTurnIsStoredNotReplayed(t *testing.T) {
 			"assistant:full answer:completed",
 		}
 		if got := messageStatuses(t, store, p); !equalStrings(got, want) {
+			t.Fatalf("messages = %v, want %v", got, want)
+		}
+	})
+}
+
+// sendGap separates two messages by more than a database round trip, the
+// precision Postgres orders turns to. A person's follow-up comes far later.
+const sendGap = 20 * time.Millisecond
+
+// TestStoppedTurnStaysBeforeItsFollowUp: a stop can take a few seconds to
+// reach the running turn, and a follow-up sent meanwhile can end first. The
+// stopped turn is still stored before it.
+func TestStoppedTurnStaysBeforeItsFollowUp(t *testing.T) {
+	forEachHistoryStore(t, func(t *testing.T, store statusStore) {
+		model := &scriptedModel{script: []scriptedReply{
+			{parts: []agentcore.StreamPart{{Kind: agentcore.StreamPartTextDelta, Text: "half"}}, blockTill: true},
+			textReply("full answer"),
+		}}
+		conv := New(Deps{Model: model, ModelMode: "mock", Emitter: noopEmitter(), History: store})
+		p := freshParams(t, "overlap")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		p.UserText = "first"
+		stopped := conv.Run(ctx, p)
+		if _, err := stopped.Recv(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(sendGap)
+		p.UserText = "follow-up"
+		if r := runTurn(t, conv, p); r.State != StateCompleted {
+			t.Fatalf("follow-up state = %s (%s)", r.State, r.Error)
+		}
+		cancel()
+		drainEvents(t, stopped)
+
+		want := []string{
+			"user:first:interrupted", "assistant:half:interrupted",
+			"user:follow-up:completed", "assistant:full answer:completed",
+		}
+		if got := messageStatuses(t, store, p); !equalStrings(got, want) {
+			t.Fatalf("messages = %v, want %v", got, want)
+		}
+	})
+}
+
+// slowSetupStore holds the first Window read until release is closed: a turn
+// still in its setup.
+type slowSetupStore struct {
+	statusStore
+	once             sync.Once
+	entered, release chan struct{}
+}
+
+func (s *slowSetupStore) Window(ctx context.Context, projectName, contextID string) (history.Window, error) {
+	first := false
+	s.once.Do(func() { first = true })
+	if first {
+		close(s.entered)
+		<-s.release
+	}
+	return s.statusStore.Window(ctx, projectName, contextID)
+}
+
+// TestTurnStoppedDuringSetupStaysBeforeItsFollowUp: the order is when each
+// message was received, not when its setup was done.
+func TestTurnStoppedDuringSetupStaysBeforeItsFollowUp(t *testing.T) {
+	forEachHistoryStore(t, func(t *testing.T, inner statusStore) {
+		store := &slowSetupStore{statusStore: inner, entered: make(chan struct{}), release: make(chan struct{})}
+		model := &scriptedModel{script: []scriptedReply{textReply("full answer"), {blockTill: true}}}
+		conv := New(Deps{Model: model, ModelMode: "mock", Emitter: noopEmitter(), History: store})
+		p := freshParams(t, "setup")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stopped := make(chan *Stream, 1)
+		first := p
+		first.UserText = "first"
+		go func() { stopped <- conv.Run(ctx, first) }()
+		<-store.entered
+		time.Sleep(sendGap)
+
+		p.UserText = "follow-up"
+		if r := runTurn(t, conv, p); r.State != StateCompleted {
+			t.Fatalf("follow-up state = %s (%s)", r.State, r.Error)
+		}
+		cancel()
+		close(store.release)
+		drainEvents(t, <-stopped)
+
+		want := []string{
+			"user:first:interrupted", "assistant::interrupted",
+			"user:follow-up:completed", "assistant:full answer:completed",
+		}
+		if got := messageStatuses(t, inner, p); !equalStrings(got, want) {
 			t.Fatalf("messages = %v, want %v", got, want)
 		}
 	})

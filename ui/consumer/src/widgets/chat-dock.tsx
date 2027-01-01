@@ -5,8 +5,13 @@ import {
   PromptCard,
 } from '@datum-cloud/datum-ui/assistant';
 import { usePluginFetch, useProjectContext } from '@datum-cloud/portal-plugin-sdk';
-import { useAssistantWorkspace, type AssistantSurface } from '@datum-cloud/assistant-chat-kit';
-import { useEffect, useRef, type CSSProperties } from 'react';
+import {
+  getConversationMessages,
+  turnStatusOf,
+  useAssistantWorkspace,
+  type AssistantSurface,
+} from '@datum-cloud/assistant-chat-kit';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 
 import { ASSISTANT_CONFIG } from '../lib/assistant-config';
 
@@ -47,6 +52,12 @@ interface ChatDockProps {
    */
   surface?: AssistantSurface;
 }
+
+/**
+ * Waits between asking whether a stopped new chat is saved. It normally is
+ * within a few seconds; the slow checks cover a server that takes longer.
+ */
+const SAVE_CHECK_DELAYS_MS = [...Array<number>(10).fill(1000), ...Array<number>(20).fill(30_000)];
 
 /**
  * `ChatDock` — the module exposed as `assistant.miloapis.com/ChatDock`,
@@ -206,9 +217,9 @@ export default function ChatDock({
 
   // Report each distinct chat id once, so StrictMode's double effects and
   // unrelated re-renders don't repeat it to the host. Only a saved chat is
-  // reported: the assistant stores a conversation when a turn finishes with
-  // an answer, so a blank chat, or one whose first reply is still streaming,
-  // would 404 in another instance asked to open it.
+  // reported: the assistant stores a conversation when its first turn ends, so a
+  // blank chat, or one whose first reply is still streaming, would 404 in
+  // another instance asked to open it.
   //
   // Moving from a reported chat to a blank, idle one (New chat, or archiving
   // or deleting the open chat) reports `null`, so the host stops pointing at
@@ -216,7 +227,45 @@ export default function ChatDock({
   // again. Nothing is reported while no id has been: the dock mounts blank
   // before it opens a host `chatId`, and a `null` then would wipe that id. A
   // transcript load is not blank either (its status is `submitted`).
-  const savedChat = messageCount > 0 && workspace.status === 'ready';
+  //
+  // Stop settles a reply here before the server has ended it, which can take
+  // a few seconds. A new chat whose only reply was stopped is not saved until
+  // then, so ask the server before reporting it. A chat in the history list
+  // is saved already.
+  const settledChat = messageCount > 0 && workspace.status === 'ready';
+  const lastMessage = workspace.messages[messageCount - 1];
+  const maybeUnsaved =
+    settledChat &&
+    !!lastMessage &&
+    turnStatusOf(lastMessage) === 'interrupted' &&
+    !chatList.some((c) => c.id === currentChatId);
+  const [confirmedChatId, setConfirmedChatId] = useState<string | null>(null);
+  const checkSave = !!onChatChange && maybeUnsaved && confirmedChatId !== currentChatId;
+  const pluginFetchRef = useRef(pluginFetch);
+  pluginFetchRef.current = pluginFetch;
+  useEffect(() => {
+    if (!checkSave) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+    const check = async (attempt: number) => {
+      // An unsaved chat is a 404, which throws.
+      const saved = await getConversationMessages(pluginFetchRef.current, projectName, currentChatId).then(
+        (stored) => stored.length > 0,
+        () => false
+      );
+      if (done) return;
+      if (saved) setConfirmedChatId(currentChatId);
+      else if (attempt < SAVE_CHECK_DELAYS_MS.length)
+        timer = setTimeout(() => void check(attempt + 1), SAVE_CHECK_DELAYS_MS[attempt]);
+    };
+    void check(0);
+    return () => {
+      done = true;
+      clearTimeout(timer);
+    };
+  }, [checkSave, projectName, currentChatId]);
+
+  const savedChat = settledChat && (!maybeUnsaved || confirmedChatId === currentChatId);
   const blankChat = messageCount === 0 && workspace.status === 'ready';
   const reportedChatIdRef = useRef<string | null>(null);
   useEffect(() => {

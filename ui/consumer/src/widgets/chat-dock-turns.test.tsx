@@ -32,6 +32,8 @@ let turns: Turn[];
 /** Every same-origin request the kit made, as `METHOD path`. */
 let requests: string[];
 let transcript: StoredMessage[];
+/** Whether the server has the conversation yet; its transcript is a 404 until then. */
+let saved: boolean;
 
 function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const { pathname } = new URL(String(input), 'http://portal.test');
@@ -58,9 +60,10 @@ function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respon
   return Promise.resolve(new Response(body, { status: 200 }));
 }
 
-const pluginFetch = vi.fn(async (input: RequestInfo | URL) =>
-  Response.json({ items: String(input).includes('/messages') ? transcript : [] })
-);
+const pluginFetch = vi.fn(async (input: RequestInfo | URL) => {
+  if (!String(input).includes('/messages')) return Response.json({ items: [] });
+  return saved ? Response.json({ items: transcript }) : new Response(null, { status: 404 });
+});
 
 const bindings: PortalPluginHostBindings = {
   useProjectContext: () => ({ project: { name: 'demo-project' }, org: undefined, isLoading: false, error: null }),
@@ -90,6 +93,7 @@ beforeEach(() => {
   turns = [];
   requests = [];
   transcript = [];
+  saved = true;
   vi.stubGlobal('fetch', vi.fn(fakeFetch));
   // jsdom has no layout, so it lacks what the chat scrolls with.
   Element.prototype.scrollTo ??= () => {};
@@ -153,6 +157,29 @@ describe.each(['dock', 'inline'] as const)('ChatDock turns without a turn frame 
     await act(() => vi.advanceTimersByTimeAsync(5000));
     expect(turns[0]!.signal.aborted).toBe(true);
     expect(turnRequests()).toEqual([]);
+  });
+
+  it.each([
+    ['in seconds', 3500, 1500],
+    ['after a minute', 60_000, 30_000],
+  ])('reports a chat stopped before any reply only once it is saved (%s)', async (_, unsavedMs, thenMs) => {
+    saved = false;
+    const onChatChange = vi.fn();
+    renderDock({ placement, prompt, onChatChange });
+    await waitFor(() => expect(turns).toHaveLength(1));
+    vi.useFakeTimers();
+
+    stop();
+
+    await act(() => vi.advanceTimersByTimeAsync(unsavedMs));
+    expect(screen.getByText('Stopped')).toBeTruthy();
+    expect(onChatChange).not.toHaveBeenCalled();
+
+    saved = true;
+    transcript = [{ seq: 1, role: 'user', content: prompt.text, status: 'interrupted' }];
+    await act(() => vi.advanceTimersByTimeAsync(thenMs));
+    expect(onChatChange).toHaveBeenCalledTimes(1);
+    expect(onChatChange.mock.calls[0]![0]).toEqual(expect.any(String));
   });
 
   it('reopens a stopped chat from the transcript with its text and marker', async () => {
